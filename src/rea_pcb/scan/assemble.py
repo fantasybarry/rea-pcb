@@ -16,21 +16,17 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from shapely import STRtree, union_all
-from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
+from shapely import union_all
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
 from shapely.geometry.base import BaseGeometry
 
-from rea_pcb.copper import find_groups
-from rea_pcb.model import Groups, PadKey
-from rea_pcb.names import _pad_sort_key
+from rea_pcb.model import PadKey
 from rea_pcb.pcb_model import (
     PadGeom,
     PartGeom,
     PcbModel,
     Side,
     ViaGeom,
-    board_from_model,
-    pad_polygon,
 )
 from rea_pcb.scan.align import Aligned, align
 from rea_pcb.scan.copper_img import CopperResult, find_copper
@@ -38,12 +34,13 @@ from rea_pcb.scan.holes import Hole, find_holes
 from rea_pcb.scan.ocr import assign_designators, read_markings, read_text
 from rea_pcb.scan.packages import load_pcblib, number_pads
 from rea_pcb.scan.parts_img import FoundPart, find_parts
+from rea_pcb.scan.probes import Unclear, settle
 from rea_pcb.scan.scan_io import Calibration, load_scans
 from rea_pcb.symbols import UNMEASURED
 
 logger = logging.getLogger(__name__)
 
-FlagKind = Literal["pin1", "marking", "probe", "rescan", "bridge"]
+FlagKind = Literal["pin1", "marking", "probe", "rescan", "bridge", "undrawable"]
 _MARKING_SCORE = 0.8  # weaker readings of a 3+ pad part's marking are asked
 _VIA_RING = 6.0  # mils of copper assumed around a via hole
 _SIDES: tuple[Side, Side] = ("top", "bottom")
@@ -191,32 +188,8 @@ def _is_ic(found: FoundPart) -> bool:
     return len(found.pads) >= 3 and one_side and not found.package.startswith("HDR")
 
 
-def _first(group: frozenset[PadKey]) -> PadKey:
-    return min(group, key=_pad_sort_key)
-
-
-def _key(a: PadKey, b: PadKey) -> str:
-    return "|".join(f"{r}.{n}" for r, n in sorted((a, b), key=_pad_sort_key))
-
-
-def _joins(
-    model: PcbModel, side: Side, geom: BaseGeometry, groups: Groups
-) -> list[frozenset[PadKey]]:
-    """Groups of `groups` that adding geom to one side would join (empty: it joins nothing)."""
-    copper = dict(model.copper)
-    copper[side] = union_all([copper[side], geom])
-    after = find_groups(
-        board_from_model(PcbModel(model.name, model.outline, model.parts, copper, model.vias))
-    )
-    for g in after:
-        merged = [old for old in groups if old <= g]
-        if len(merged) >= 2:
-            return sorted(merged, key=_first)
-    return []
-
-
 _Raised = tuple[FlagKind, tuple[str, ...], str, BaseGeometry, tuple[PadKey, PadKey] | None]
-_ORDER = {"rescan": 0, "pin1": 1, "marking": 2, "bridge": 3, "probe": 4}
+_ORDER = {"rescan": 0, "pin1": 1, "marking": 2, "undrawable": 3, "bridge": 4, "probe": 5}
 
 
 def _ask(kind: FlagKind, ref: str = "", text: str = "", key: str = "") -> str:
@@ -231,8 +204,10 @@ def _ask(kind: FlagKind, ref: str = "", text: str = "", key: str = "") -> str:
     if kind == "marking":
         entry = f'{{"{ref}": {{"comment": ...}}}}'
         return f'{ref}: marking unreadable (read "{text}"); answer parts {entry}'
-    what = "Solder joins" if kind == "bridge" else "Unclear copper between"
     a, b = key.split("|")
+    if kind == "undrawable":
+        return f"{a} and {b} measured connected, but no unclear copper joins them: draw it by hand"
+    what = "Solder joins" if kind == "bridge" else "Unclear copper between"
     return f'{what} {a} and {b}: measure with a meter, answer probes {{"{key}": true or false}}'
 
 
@@ -256,48 +231,26 @@ def _copper(
     answers: ScanAnswers,
     flags: list[_Raised],
 ) -> dict[Side, BaseGeometry]:
-    """Settled copper plus every unclear area: kept, dropped, or asked about."""
-    a, cu = obs.aligned, obs.copper
-    Candidate = tuple[FlagKind, Side, BaseGeometry, bool, tuple[PadKey, PadKey] | None]
-    candidates: list[Candidate] = []
+    """Settled copper plus the unclear areas the answers allow; open questions become flags."""
+    cu = obs.copper
+    unclear: list[Unclear] = []
     for found, part in zip(obs.parts, parts, strict=True):
         for i, j, metal in found.bridges:  # solder left after desoldering: off unless measured
             joined = ((part.ref, part.pads[i].number), (part.ref, part.pads[j].number))
-            candidates.append(("bridge", found.pads[i].side or found.side, metal, False, joined))
+            unclear.append(
+                Unclear("bridge", found.pads[i].side or found.side, metal, False, joined)
+            )
     for side in (s for s in _SIDES if s not in cu.rescan):
-        # pieces a hair apart are one unclear area (a faint trace breaks up): test them together
+        # pieces a hair apart are one unclear area (a faint trace breaks up)
         areas = _pieces(union_all([p.buffer(1.0) for p in _pieces(cu.uncertain[side])]))
-        candidates.extend(("probe", side, area, True, None) for area in areas)
-    removed = {s: union_all([g for _, gs, g, _, _ in candidates if gs == s]) for s in _SIDES}
+        unclear.extend(Unclear("probe", side, area, True, None) for area in areas)
+    removed = {s: union_all([u.geom for u in unclear if u.side == s]) for s in _SIDES}
     base: dict[Side, BaseGeometry] = {s: cu.copper[s].difference(removed[s]) for s in _SIDES}
-    pessimistic = PcbModel(a.name, a.outline, tuple(parts), base, vias)
-    groups = find_groups(board_from_model(pessimistic))
-    things = {
-        s: STRtree(
-            [
-                *_pieces(base[s]),
-                *(pad_polygon(p) for q in parts for p in q.pads if p.side in (s, None)),
-                *(Point(v.x, v.y).buffer(v.diameter / 2) for v in vias),
-            ]
-        )
-        for s in _SIDES
-    }
-    final: dict[Side, list[BaseGeometry]] = {s: [base[s]] for s in _SIDES}
-    for kind, side, geom, default, pair in candidates:
-        touching = len(things[side].query(geom, predicate="intersects"))
-        merged = _joins(pessimistic, side, geom, groups) if touching >= 2 else []
-        if not merged:
-            final[side].append(geom)  # joins nothing: harmless either way, keep it
-            continue
-        a_key, b_key = pair if pair is not None else (_first(merged[0]), _first(merged[1]))
-        key = _key(a_key, b_key)
-        answer = answers.probes.get(key)
-        if default if answer is None else answer:
-            final[side].append(geom)
-        if answer is None:
-            refs = tuple(sorted({a_key[0], b_key[0]}))
-            flags.append((kind, refs, _ask(kind, key=key), geom, (a_key, b_key)))
-    return {s: union_all(final[s]) for s in _SIDES}
+    copper, questions = settle(base, unclear, parts, vias, answers.probes)
+    for q in questions:
+        refs = tuple(sorted({q.pads[0][0], q.pads[1][0]}))
+        flags.append((q.kind, refs, _ask(q.kind, key=q.key), q.geom, q.pads))
+    return copper
 
 
 def build(obs: Observation, answers: ScanAnswers) -> ScanResult:
