@@ -7,6 +7,9 @@ dependencies = [
     "altium-monkey==2026.9.22",
     "shapely==2.2.0",
     "olefile==0.47",
+    "opencv-python-headless==5.1.0.95",
+    "numpy==2.5.5",
+    "pillow==12.3.0",
 ]
 
 [project.scripts]

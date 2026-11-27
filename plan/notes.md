@@ -100,3 +100,10 @@ Verified unless marked inference.
 - altium-monkey 2026.9.22 has a PcbDoc writer: `add_component`, `add_pad`, `add_track`, `add_via`,
   `add_region`, `add_net`, `set_outline_vertices_mils`, `save`. Not yet tested by us.
   `add_net` documents net-name matching as case-insensitive: `GND` and `gnd` are one net in Altium.
+
+## Scan-step dependencies (2026-11-27)
+
+- opencv-python-headless 5.1.0.95 (Apache-2.0), numpy 2.5.5 (BSD-3-Clause), pillow 12.3.0 (MIT-CMU).
+- pillow and lxml cannot be raised past their known CVEs (fixes: pillow 13.0.0, lxml 6.1.0):
+  altium-monkey 2026.9.22 pins `pillow==12.3.0` and `lxml==6.0.2` exactly. Needs a newer
+  altium-monkey release, or an override we would have to test ourselves.

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from rea_pcb.model import Board
+from rea_pcb.pcb_model import PcbModel
 
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
@@ -41,6 +42,21 @@ def BG0249() -> Path:
     if path is None:
         pytest.skip("BG0249 .PcbDoc sample not present in samples/")
     return path
+
+
+@pytest.fixture(scope="session")
+def hl_model(HL_PCB: Path) -> PcbModel:
+    from rea_pcb.pcb_model import model_from_pcbdoc
+
+    return model_from_pcbdoc(HL_PCB)
+
+
+@pytest.fixture(scope="session")
+def hl_scans(hl_model: PcbModel, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Five synthetic scans of HL1111_B1 with the default SynthConfig."""
+    from synth import SynthConfig, render_scans
+
+    return render_scans(hl_model, tmp_path_factory.mktemp("hl_scans"), SynthConfig())
 
 
 def strip_answers(board: Board) -> Board:

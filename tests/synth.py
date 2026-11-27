@@ -1,0 +1,256 @@
+"""Render five synthetic flatbed scans of a PcbModel, with the transforms saved as ground truth.
+
+Frame convention shared with rea_pcb.scan.align: the board frame is the backlit scan's pixel frame
+converted to true mils (x right, y up, origin at the image's bottom-left), top view.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from shapely import union_all
+from shapely.geometry import GeometryCollection, MultiPoint, MultiPolygon, Point, Polygon, box
+from shapely.geometry.base import BaseGeometry
+
+from rea_pcb.pcb_model import PartGeom, PcbModel, Side, pad_polygon
+
+SCAN_NAMES = ("top", "bottom", "bare_top", "bare_bottom", "backlit")
+_LID = (246, 246, 244)
+_SILVER = (192, 192, 186)
+_SILK = (238, 238, 232)
+_MASKS = {"green": ((24, 84, 36), (72, 142, 64)), "black": ((22, 22, 24), (30, 30, 32))}
+_PAD_PX = 20
+_MARGIN_MILS = 300.0
+
+
+@dataclass(frozen=True)
+class SynthConfig:
+    """How the fake scans are made. Each scan gets its own placement derived from these."""
+
+    dpi: int = 1200
+    rotation_deg: float = 7.0
+    flip_axis: Literal["x", "y"] = "y"
+    scale_error: float = 0.003  # x only, as a scanner's motor axis would
+    noise: float = 4.0
+    mask: Literal["green", "black"] = "green"
+    seed: int = 0
+
+
+def _polys(geom: BaseGeometry) -> Iterator[Polygon]:
+    if isinstance(geom, Polygon):
+        yield geom
+    elif isinstance(geom, MultiPolygon | GeometryCollection):
+        for g in geom.geoms:
+            yield from _polys(g)
+
+
+class _Canvas:
+    """A top-view raster of the board at the scan's resolution (board-frame pixels)."""
+
+    def __init__(self, model: PcbModel, ppm: float) -> None:
+        self.ppm = ppm
+        self.minx, self.miny, self.maxx, self.maxy = model.outline.bounds
+        self.w = int(math.ceil((self.maxx - self.minx) * ppm)) + 2 * _PAD_PX
+        self.h = int(math.ceil((self.maxy - self.miny) * ppm)) + 2 * _PAD_PX
+        self.img = np.full((self.h, self.w, 3), _LID, np.uint8)
+
+    def model_to_px(self) -> np.ndarray:
+        p = self.ppm
+        return np.array(
+            [[p, 0, -self.minx * p + _PAD_PX], [0, -p, self.maxy * p + _PAD_PX], [0, 0, 1]]
+        )
+
+    def px(self, x: float, y: float) -> tuple[float, float]:
+        return (x - self.minx) * self.ppm + _PAD_PX, (self.maxy - y) * self.ppm + _PAD_PX
+
+    def fill(self, geom: BaseGeometry, color: tuple[int, int, int]) -> None:
+        for poly in _polys(geom):
+            rings = [poly.exterior, *poly.interiors]
+            pts = [np.round([self.px(x, y) for x, y in r.coords]).astype(np.int32) for r in rings]
+            cv2.fillPoly(self.img, pts, color)
+
+    def text(
+        self,
+        s: str,
+        x: float,
+        y: float,
+        h_mils: float,
+        color: tuple[int, int, int],
+        mirror: str | None,
+    ) -> None:
+        """Draw s with its top-left at (x, y) mils; mirrored when it sits on the bottom side."""
+        font = ImageFont.load_default(size=max(int(h_mils * self.ppm), 8))
+        x0, t, r, b = font.getbbox(s)
+        patch = Image.new("L", (r - x0 + 2, b - t + 2), 0)
+        ImageDraw.Draw(patch).text((1 - x0, 1 - t), s, fill=255, font=font)
+        if mirror == "y":
+            patch = patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        elif mirror == "x":
+            patch = patch.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        u, v = (int(round(c)) for c in self.px(x, y))
+        a = np.asarray(patch) > 128
+        hh, ww = a.shape
+        if u < 0 or v < 0 or u + ww > self.w or v + hh > self.h:
+            return
+        self.img[v : v + hh, u : u + ww][a] = color
+
+    def text_size_mils(self, s: str, h_mils: float) -> tuple[float, float]:
+        font = ImageFont.load_default(size=max(int(h_mils * self.ppm), 8))
+        x0, t, r, b = font.getbbox(s)
+        return (r - x0) / self.ppm, (b - t) / self.ppm
+
+
+def body_polygon(part: PartGeom) -> Polygon:
+    """Synthetic body outline: over the pad centres, leads of ICs left half visible."""
+    centres = MultiPoint([(p.x, p.y) for p in part.pads])
+    small = min(min(p.w, p.h) for p in part.pads)
+    rect = centres.minimum_rotated_rectangle
+    if len(part.pads) >= 3:
+        shrunk = rect.buffer(-0.5 * max(max(p.w, p.h) for p in part.pads), join_style="mitre")
+        if isinstance(shrunk, Polygon) and not shrunk.is_empty:
+            return shrunk
+    grown = rect.buffer(0.35 * small, cap_style="square", join_style="mitre")
+    return grown if isinstance(grown, Polygon) else box(*grown.bounds)
+
+
+def _side_pads(model: PcbModel, side: Side) -> BaseGeometry:
+    return union_all(
+        [pad_polygon(p) for q in model.parts for p in q.pads if p.side in (side, None)]
+    )
+
+
+def _holes(model: PcbModel) -> list[tuple[float, float, float]]:
+    out = [(v.x, v.y, v.hole) for v in model.vias]
+    out += [(p.x, p.y, p.hole) for q in model.parts for p in q.pads if p.hole > 0]
+    return out
+
+
+def _marking(part: PartGeom) -> str | None:
+    if part.ref.startswith("R") and "(" in part.comment:
+        code = part.comment.split("(", 1)[1].split(")", 1)[0]
+        return code if code.isascii() and code else None
+    if part.ref.startswith("C") or not part.comment:
+        return None
+    word = part.comment.split()[0]
+    return word if word.isascii() else None
+
+
+def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: SynthConfig) -> None:
+    laminate, copper = _MASKS[cfg.mask]
+    mirror = cfg.flip_axis if side == "bottom" else None
+    c.fill(model.outline, laminate)
+    vias = [Point(v.x, v.y).buffer(v.diameter / 2) for v in model.vias]
+    pads = _side_pads(model, side)
+    c.fill(union_all([model.copper[side], pads, *vias]), copper)
+    c.fill(pads, _SILVER)
+    parts = [p for p in model.parts if p.side == side]
+    bodies = {p.ref: body_polygon(p) for p in parts}
+    obstacles = union_all([model.copper[side], pads, *bodies.values()]).buffer(10)
+    for part in parts:  # silkscreen designator in the first free spot around the body
+        tw, th = c.text_size_mils(part.ref, 40)
+        x1, y1, x2, y2 = bodies[part.ref].bounds
+        spots = [(x1, y2 + 25 + th), (x1, y1 - 25), (x1 - 25 - tw, y2), (x2 + 25, y2)]
+        for sx, sy in spots:
+            if not box(sx, sy - th, sx + tw, sy).intersects(obstacles):
+                c.text(part.ref, sx, sy, 40, _SILK, mirror)
+                break
+    if populated:
+        for part in parts:
+            body = bodies[part.ref]
+            dark = (170, 128, 78) if part.ref.startswith("C") else (26, 26, 28)
+            c.fill(body, dark)
+            bx1, by1, bx2, by2 = body.bounds
+            short = min(bx2 - bx1, by2 - by1)
+            pad1 = next((p for p in part.pads if p.number == "1"), part.pads[0])
+            centre = body.centroid
+            if len(part.pads) >= 3:
+                dot = Point(
+                    centre.x + 0.7 * (pad1.x - centre.x), centre.y + 0.7 * (pad1.y - centre.y)
+                )
+                c.fill(dot.buffer(0.15 * short), (226, 226, 226))
+            if part.ref.startswith("D"):
+                band = Point(
+                    centre.x + 0.6 * (pad1.x - centre.x), centre.y + 0.6 * (pad1.y - centre.y)
+                )
+                c.fill(
+                    band.buffer(0.18 * short, cap_style="square").intersection(body),
+                    (150, 150, 150),
+                )
+            mark = _marking(part)
+            if mark:
+                h = min(0.4 * short, 40.0)
+                tw, th = c.text_size_mils(mark, h)
+                if tw < bx2 - bx1:
+                    c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
+    for x, y, d in _holes(model):
+        c.fill(Point(x, y).buffer(d / 2), _LID)
+
+
+def _draw_backlit(c: _Canvas, model: PcbModel) -> None:
+    c.fill(model.outline, (74, 74, 74))
+    allcu = union_all(
+        [*model.copper.values(), _side_pads(model, "top"), _side_pads(model, "bottom")]
+    )
+    c.fill(allcu, (38, 38, 38))
+    for x, y, d in _holes(model):
+        c.fill(Point(x, y).buffer(d / 2), (250, 250, 250))
+
+
+def _placement(
+    c: _Canvas, name: str, k: int, cfg: SynthConfig, rng: np.random.Generator, size: int
+) -> np.ndarray:
+    """3x3 board-frame px -> scan px: mirror (bottom), rotate, scale error, translate."""
+    cx, cy = c.w / 2, c.h / 2
+    to0 = np.array([[1, 0, -cx], [0, 1, -cy], [0, 0, 1]], float)
+    flip = np.eye(3)
+    if name in ("bottom", "bare_bottom"):
+        flip = np.diag([-1.0, 1, 1]) if cfg.flip_axis == "y" else np.diag([1.0, -1, 1])
+    a = math.radians(cfg.rotation_deg + (0 if name == "backlit" else 13.0 * k))
+    rot = np.array([[math.cos(a), math.sin(a), 0], [-math.sin(a), math.cos(a), 0], [0, 0, 1]])
+    scale = np.diag([1 + cfg.scale_error, 1.0, 1.0])
+    off = rng.uniform(-100, 100, 2) * c.ppm
+    to_c = np.array([[1, 0, size / 2 + off[0]], [0, 1, size / 2 + off[1]], [0, 0, 1]])
+    return to_c @ scale @ rot @ flip @ to0
+
+
+def render_scans(model: PcbModel, folder: Path, cfg: SynthConfig) -> Path:
+    """Write top, bottom, bare_top, bare_bottom and backlit PNGs plus truth.json into folder."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(cfg.seed)
+    ppm = cfg.dpi / 1000
+    truth: dict[str, object] = {"dpi": cfg.dpi, "scale_error": cfg.scale_error}
+    for k, name in enumerate(SCAN_NAMES):
+        c = _Canvas(model, ppm)
+        if name == "backlit":
+            _draw_backlit(c, model)
+        else:
+            side: Side = "bottom" if name.endswith("bottom") else "top"
+            _draw_side(c, model, side, not name.startswith("bare"), cfg)
+        size = int(math.hypot(c.w, c.h) + 2 * _MARGIN_MILS * ppm)
+        m = _placement(c, name, k, cfg, rng, size)
+        img = cv2.warpAffine(c.img, m[:2], (size, size), flags=cv2.INTER_LINEAR, borderValue=_LID)
+        img = cv2.GaussianBlur(img, (3, 3), 0)
+        noisy = img.astype(np.float32) + rng.normal(0, cfg.noise, img.shape)
+        img = np.clip(noisy, 0, 255).astype(np.uint8)
+        Image.fromarray(img).save(folder / f"{name}.png", dpi=(cfg.dpi, cfg.dpi))
+        truth[name] = {"affine": (m @ c.model_to_px())[:2].tolist(), "height": size}
+    (folder / "truth.json").write_text(json.dumps(truth), encoding="utf-8")
+    return folder
+
+
+def to_frame(folder: Path, x: float, y: float) -> tuple[float, float]:
+    """Map model mils to the board frame (backlit pixels in true mils, y up)."""
+    t = json.loads((Path(folder) / "truth.json").read_text(encoding="utf-8"))
+    a = np.array(t["backlit"]["affine"])
+    col, row = a @ np.array([x, y, 1.0])
+    ppm = t["dpi"] / 1000
+    return float(col / (ppm * (1 + t["scale_error"]))), float((t["backlit"]["height"] - row) / ppm)
