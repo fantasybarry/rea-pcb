@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 _MARGIN_MILS = 50.0
 _REFLECTIVE_HOLE = 236  # grey level: the white lid seen through a hole (silkscreen comes close)
+_MIN_CORRELATION = 0.7  # ponytail: synthetic real fits 0.96-0.98, a wrong image 0.41; retune
 _ORDER = ("backlit", "bare_top", "bare_bottom", "top", "bottom")
 
 
@@ -157,7 +158,7 @@ def _correlate(
     warp = (_three(best) @ raster)[:2].astype(np.float32)
     criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 200, 1e-7)
     try:
-        _, warp = cv2.findTransformECC(
+        score, warp = cv2.findTransformECC(
             tgray,
             gray(img).astype(np.float32),
             warp,
@@ -168,6 +169,12 @@ def _correlate(
         )
     except cv2.error as exc:
         raise BoardError(f"could not line up a populated scan with its bare scan ({exc})") from exc
+    logger.debug("correlation %.3f", score)
+    if score < _MIN_CORRELATION:
+        raise BoardError(
+            f"could not line up a populated scan with its bare scan (match {score:.2f}); "
+            "rescan it with the same board the same way up"
+        )
     return np.asarray((_three(warp) @ np.linalg.inv(raster))[:2])
 
 

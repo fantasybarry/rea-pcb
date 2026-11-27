@@ -69,3 +69,18 @@ def test_board_touching_the_edge(hl_model: PcbModel, tmp_path: Path) -> None:
     folder = render_scans(hl_model, tmp_path / "s", SynthConfig(rotation_deg=0.0, shift_mils=600))
     with pytest.raises(BoardError, match="touches the image edge in bare_top"):
         align(load_scans(folder), _CAL)
+
+
+def test_correlation_that_does_not_fit_stops(hl_aligned: Aligned, hl_scans: Path) -> None:
+    from rea_pcb.scan.align import _correlate
+
+    a = hl_aligned
+    ppm = a.px_per_mil
+    x0, ytop = a.origin
+    raster = np.array([[1 / ppm, 0, x0], [0, -1 / ppm, ytop], [0, 0, 1]])
+    template = a.images["bare_top"]
+    size = (template.shape[1], template.shape[0])
+    guess = np.diag([1 / ppm, -1 / ppm]) @ a.transforms["top"]
+    wrong = load_scans(hl_scans).images["bare_bottom"]  # a real board image, wrong content
+    with pytest.raises(BoardError, match="could not line up"):
+        _correlate(wrong, template, [guess], ppm, raster, size)
