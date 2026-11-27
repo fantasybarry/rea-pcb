@@ -89,4 +89,4 @@ def test_solder_bridge_is_split_and_reported(hl_model: PcbModel, tmp_path: Path)
     )
     found, truth = pairs["U5"]
     assert len(found.pads) == 8
-    assert [{truth[i], truth[j]} for i, j, _ in found.bridges] == [{"1", "2"}]
+    assert [({truth[i], truth[j]}, on) for i, j, _, on in found.bridges] == [({"1", "2"}, "bottom")]

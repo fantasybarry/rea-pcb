@@ -129,3 +129,48 @@ def test_unchanged_model_without_answers_is_stable(hl_obs: Observation) -> None:
     a, b = build(hl_obs, _NO_ANSWERS), build(hl_obs, _NO_ANSWERS)
     assert [q.ref for q in a.model.parts] == [q.ref for q in b.model.parts]
     assert replace(a, model=b.model) == replace(b, model=b.model)
+
+
+def _bridge_case(model: PcbModel, ref: str, a: str, b: str, side: str, tmp: Path, width: float):
+    part = next(p for p in model.parts if p.ref == ref)
+    pa, pb = (next(p for p in part.pads if p.number == n) for n in (a, b))
+    cfg = SynthConfig(plants=(Plant("bridge", side, ((pa.x, pa.y), (pb.x, pb.y)), width=width),))  # type: ignore[arg-type]
+    folder = render_scans(model, tmp, cfg)
+    return observe(folder, calibration_for(cfg), []), frame_model(model, folder)
+
+
+def test_smd_solder_bridge_is_asked_and_off_by_default(hl_model: PcbModel, tmp_path: Path) -> None:
+    obs, frame = _bridge_case(hl_model, "U5", "1", "2", "bottom", tmp_path, 12)
+    result = build(obs, _NO_ANSWERS)
+    names = _translate(result.model, frame)
+    bridges = [f for f in result.flags if f.kind == "bridge"]
+    assert len(bridges) == 1 and bridges[0].probe is not None
+    assert {names[k] for k in bridges[0].probe} == {("U5", "1"), ("U5", "2")}
+    groups = _true_side_groups(result.model, frame)
+    assert not any({("U5", "1"), ("U5", "2")} <= g for g in groups)  # not shorted by default
+    key = "|".join(f"{r}.{n}" for r, n in bridges[0].probe)
+    on = build(obs, ScanAnswers({}, {}, {key: True}))
+    assert any({("U5", "1"), ("U5", "2")} <= g for g in _true_side_groups(on.model, frame))
+
+
+@pytest.mark.parametrize("width", [12.0, 24.0])
+def test_tht_solder_bridge_is_asked(hl_model: PcbModel, tmp_path: Path, width: float) -> None:
+    from test_scan_holes import _free_spots
+
+    from rea_pcb.pcb_model import PadGeom, PartGeom
+
+    ((hx, hy),) = _free_spots(hl_model, 1)
+    pads = (
+        PadGeom("1", hx - 25, hy, 40, 40, 0.0, True, None, 14),
+        PadGeom("2", hx + 25, hy, 40, 40, 0.0, True, None, 14),
+    )
+    model = replace(
+        hl_model, parts=(*hl_model.parts, PartGeom("J9", "HDR", "HDR1X2", "top", hx, hy, 0.0, pads))
+    )
+    obs, frame = _bridge_case(model, "J9", "1", "2", "bottom", tmp_path, width)
+    result = build(obs, _NO_ANSWERS)
+    names = _translate(result.model, frame)
+    bridges = [f for f in result.flags if f.kind == "bridge"]
+    assert len(bridges) == 1 and bridges[0].probe is not None
+    assert {names[k] for k in bridges[0].probe} == {("J9", "1"), ("J9", "2")}
+    assert not any({("J9", "1"), ("J9", "2")} <= g for g in _true_side_groups(result.model, frame))

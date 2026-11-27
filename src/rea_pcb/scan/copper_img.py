@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 # ponytail: tuned on synthetic scans; retune all four on the first real scans (scan plan Task 11)
 MIN_CONTRAST = 12.0  # Lab distance between the copper and laminate clusters
 SILK_MAX_STROKE_MILS = 12.0  # bright strokes thinner than this are silkscreen, not pads
+_RING_MIN_MILS = 3.0  # thinner bright rims around holes are blur, not a pad's ring
+_RING_COVER = 0.6  # share of a hole's rim a pad's ring covers (a letter touching it covers less)
 _BRIGHT_L, _MAX_CHROMA = 165, 25  # silver pads and silkscreen (OpenCV 8-bit Lab)
 _GOLD_L, _GOLD_B = 150, 35  # ENIG pads: bright and yellow
 _HALF_BAND = 0.2  # |t - 0.5| below this is undecided
@@ -48,13 +50,36 @@ def _disk(px: int) -> np.ndarray:
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
 
 
-def _split_bright(bright: np.ndarray, ppm: float) -> tuple[np.ndarray, np.ndarray]:
-    """Bright components -> (pads, silkscreen) masks by their widest stroke."""
+def _rings(labels: np.ndarray, n: int, holes: np.ndarray) -> np.ndarray:
+    """Bright components that surround a hole (most of its rim): a pad's ring, not a letter."""
+    h_n, h_labels = cv2.connectedComponents(holes)
+    if h_n <= 1:
+        return np.zeros(n, bool)
+    near = cv2.dilate(h_labels.astype(np.float32), _disk(3)).astype(np.int32)
+    rim = (near > 0) & (h_labels == 0)
+    rim_size = np.bincount(near[rim], minlength=h_n)
+    lit = rim & (labels > 0)
+    pairs, counts = np.unique(labels[lit].astype(np.int64) * h_n + near[lit], return_counts=True)
+    ring = np.zeros(n, bool)
+    cover = counts / np.maximum(rim_size[pairs % h_n], 1)
+    ring[(pairs // h_n)[cover >= _RING_COVER]] = True
+    return ring
+
+
+def _split_bright(
+    bright: np.ndarray, ppm: float, holes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bright components -> (pads, silkscreen) masks by their widest stroke.
+
+    Anything touching a hole is a pad's ring: silkscreen is never printed there.
+    """
     n, labels = cv2.connectedComponents(bright)
     half_width = cv2.distanceTransform(bright, cv2.DIST_L2, 3)
     widest = np.zeros(n, np.float32)
     np.maximum.at(widest, np.asarray(labels, np.int32).ravel(), half_width.ravel())
     thin = 2 * widest / ppm < SILK_MAX_STROKE_MILS
+    thin[0] = False
+    thin &= ~(_rings(labels, n, holes) & (2 * widest / ppm >= _RING_MIN_MILS))
     thin[0] = False
     silk = thin[labels] & (bright > 0)
     pads = (bright > 0) & ~silk
@@ -159,7 +184,7 @@ def _side(
     chroma = np.hypot(da, db)
     metal = ((lum > _BRIGHT_L) & (chroma < _MAX_CHROMA)) | ((lum > _GOLD_L) & (db > _GOLD_B))
     bright = (metal & (inside > 0) & (holes == 0)).astype(np.uint8) * 255
-    pads, silk = _split_bright(bright, a.px_per_mil)
+    pads, silk = _split_bright(bright, a.px_per_mil, holes)
     pads = cv2.dilate(pads, _disk(2))  # the blurred rim of a pad is still the pad
     silk = np.where(pads > 0, 0, cv2.dilate(silk, _disk(2))).astype(np.uint8)
     area = (inside > 0) & (holes == 0) & (pads == 0) & (silk == 0)

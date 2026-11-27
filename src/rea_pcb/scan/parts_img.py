@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 from shapely import union_all
-from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
+from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from rea_pcb.pcb_model import Side
@@ -32,8 +32,13 @@ _BODY_DIFF = 25.0  # populated vs bare colour distance (Lab) that marks a body
 _MIN_BODY = 150.0  # square mils
 _REACH = 40.0  # pads this close to a body belong to it
 _SOLIDITY = 0.85  # less than this, a blob may be pads joined by solder
+_ROUND_FILL = 0.88  # a pad filling less of its rectangle than this is round (circle: 0.785)
+_NEIGHBOURS = 60.0  # mils: pads farther apart than this are not checked for solder between
 _BAND_DIFF = 80.0  # a stripe this much brighter or darker than the body is a band
 _SIDES: tuple[Side, Side] = ("top", "bottom")
+
+
+Bridge = tuple[int, int, BaseGeometry, Side]  # pad index, pad index, metal between, its side
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class FoundPart:
     footprint: str
     numbers: tuple[str, ...] | None
     pin1_seen: bool
-    bridges: tuple[tuple[int, int, BaseGeometry], ...]  # pad index, pad index, metal between
+    bridges: tuple[Bridge, ...]
 
 
 @dataclass
@@ -75,11 +80,15 @@ def _blob(poly: Polygon, side: Side | None) -> PadBlob:
     if abs(((a1 - a) % 180) - 90) < 1:  # e1 is the vertical-ish edge
         w, h = h, w
     c = poly.centroid
+    filled = Polygon(poly.exterior)  # a through-hole ring counts with its hole
+    if filled.area < _ROUND_FILL * rect.area:  # a circle fills pi/4 of its square
+        return PadBlob(c.x, c.y, w, h, 0.0, side, round=True)
     return PadBlob(c.x, c.y, w, h, a, side)
 
 
 def _split(poly: Polygon) -> tuple[list[Polygon], list[Polygon]]:
     """A blob -> (pads, bridges). Compact blobs are one pad."""
+    poly = Polygon(poly.exterior)  # a through-hole ring is one compact pad, not a dumbbell
     if poly.area / poly.convex_hull.area >= _SOLIDITY:
         return [poly], []
     for r in (3.0, 5.0, 8.0, 12.0):
@@ -89,36 +98,110 @@ def _split(poly: Polygon) -> tuple[list[Polygon], list[Polygon]]:
     return [poly], []
 
 
-def _pads(
-    cu: CopperResult, holes: Sequence[Hole]
-) -> tuple[list[_Pad], list[tuple[int, int, BaseGeometry]]]:
+def _neck(blob: BaseGeometry, a: Polygon, b: Polygon) -> BaseGeometry | None:
+    """The blob's metal in a thin strip across the gap halfway between two pads; None if none.
+
+    The strip runs perpendicular to the line joining the pads and is longer than any pad, so
+    removing it cuts every path through the gap: a thinner cut leaves a rim that keeps the short.
+    """
+    if a.distance(b) > _NEIGHBOURS:  # far apart: not checked for solder between
+        return None
+    ca, cb = a.centroid, b.centroid
+    dx, dy = cb.x - ca.x, cb.y - ca.y
+    length = math.hypot(dx, dy)
+    if length == 0:
+        return None
+    mid = Point((ca.x + cb.x) / 2, (ca.y + cb.y) / 2)
+    reach = max(a.length, b.length)  # longer than either pad is wide
+    across = LineString(
+        [
+            (mid.x - dy / length * reach, mid.y + dx / length * reach),
+            (mid.x + dy / length * reach, mid.y - dx / length * reach),
+        ]
+    )
+    strip = across.buffer(1.5, cap_style="flat")
+    if strip.intersects(a) or strip.intersects(b):
+        return None  # the gap is too narrow to tell solder from the pads
+    neck = blob.intersection(strip)
+    return neck if neck.area > 2 else None
+
+
+def _pads(cu: CopperResult, holes: Sequence[Hole]) -> tuple[list[_Pad], list[Bridge]]:
     pads: list[_Pad] = []
-    bridges: list[tuple[int, int, BaseGeometry]] = []
+    bridges: list[Bridge] = []
     for side in _SIDES:
         for blob in _pieces(cu.exposed[side]):
             for piece in _pieces(blob.buffer(-_SHRINK), 4.0):
-                found, metal = _split(piece)
+                found, _ = _split(piece)
                 start = len(pads)
                 pads.extend(_Pad(_blob(p, side), p) for p in found)
-                joined: dict[tuple[int, int], list[Polygon]] = {}
-                for m in metal:  # metal that touches two pads is a bridge; corner trims are not
-                    touching = [i for i in range(start, len(pads)) if pads[i].poly.distance(m) < 2]
-                    if len(touching) >= 2:
-                        joined.setdefault((touching[0], touching[1]), []).append(m)
-                bridges.extend((i, j, union_all(ms)) for (i, j), ms in joined.items())
-    drop: set[int] = set()
+                if len(found) < 2:
+                    continue
+                for i in range(start, len(pads)):
+                    for j in range(i + 1, len(pads)):
+                        neck = _neck(blob, pads[i].poly, pads[j].poly)
+                        if neck is not None:
+                            bridges.append((i, j, neck, side))
+    pads, bridges = _split_by_holes(pads, bridges, [h for h in holes if h.kind == "pad"])
+    owner = list(range(len(pads)))  # pads merged into another point at it
     for h in (h for h in holes if h.kind == "pad"):  # one through-hole pad, not two blobs
         c = Point(h.x, h.y)
-        both = [i for i, p in enumerate(pads) if p.poly.distance(c) <= h.diameter / 2 + 3]
+        both = [
+            i
+            for i, p in enumerate(pads)
+            if owner[i] == i and p.poly.distance(c) <= h.diameter / 2 + 3
+        ]
         if both:
             merged = union_all([pads[i].poly for i in both]).convex_hull
             assert isinstance(merged, Polygon)
-            drop.update(both[1:])
+            for i in both[1:]:
+                owner[i] = both[0]
             pads[both[0]] = _Pad(_blob(merged, None), merged)
-    keep = [i for i in range(len(pads)) if i not in drop]
+    keep = [i for i in range(len(pads)) if owner[i] == i]
     index = {old: new for new, old in enumerate(keep)}
-    kept_bridges = [(index[i], index[j], m) for i, j, m in bridges if i in index and j in index]
+    kept_bridges = []
+    for i, j, m, bside in bridges:  # a bridge on a merged blob now joins the merged pads
+        a, b = index[owner[i]], index[owner[j]]
+        if a != b:
+            kept_bridges.append((a, b, m, bside))
     return [pads[i] for i in keep], kept_bridges
+
+
+def _split_by_holes(
+    pads: list[_Pad], bridges: list[Bridge], holes: Sequence[Hole]
+) -> tuple[list[_Pad], list[Bridge]]:
+    """A blob over two or more pad holes is solder joining them: one pad per hole, plus bridges."""
+    out: list[_Pad] = []
+    new_index: dict[int, int] = {}
+    extra: list[Bridge] = []
+    for i, pad in enumerate(pads):
+        inside = [h for h in holes if pad.poly.distance(Point(h.x, h.y)) <= h.diameter / 2 + 3]
+        if len(inside) < 2:
+            new_index[i] = len(out)
+            out.append(pad)
+            continue
+        cells = []
+        for h in inside:
+            gap = min(math.dist((h.x, h.y), (o.x, o.y)) for o in inside if o is not h)
+            cell = pad.poly.intersection(Point(h.x, h.y).buffer(gap / 2 - 4))  # room for a cut
+            if isinstance(cell, Polygon) and not cell.is_empty:
+                cells.append(cell)
+        if len(cells) < 2:
+            new_index[i] = len(out)
+            out.append(pad)
+            continue
+        start = len(out)
+        new_index[i] = start
+        out.extend(_Pad(_blob(c, pad.blob.side), c) for c in cells)
+        full = pad.poly.buffer(_SHRINK + 0.5)  # the blob was shrunk; the solder is wider
+        on: Side = pad.blob.side or "bottom"  # blobs are per side until through-holes merge
+        for a in range(start, len(out)):
+            for b in range(a + 1, len(out)):
+                neck = _neck(full, out[a].poly, out[b].poly)
+                if neck is not None:
+                    extra.append((a, b, neck, on))
+    moved = [(new_index[i], new_index[j], m, bs) for i, j, m, bs in bridges]
+    return out, moved + extra
 
 
 def _disk(px: int) -> np.ndarray:
@@ -261,7 +344,7 @@ def find_parts(
             footprint, numbers = package, number_pads(blobs, package, pin1, side)
         local = {i: n for n, i in enumerate(idx)}
         own_bridges = tuple(
-            (local[i], local[j], m) for i, j, m in bridges if i in local and j in local
+            (local[i], local[j], m, bs) for i, j, m, bs in bridges if i in local and j in local
         )
         parts.append(
             FoundPart(

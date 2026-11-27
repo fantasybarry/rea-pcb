@@ -176,7 +176,7 @@ def _part_geom(
             )
             hole = nearest.diameter if nearest else 0.0
         pads.append(
-            PadGeom(number, blob.x, blob.y, blob.w, blob.h, blob.angle, False, blob.side, hole)
+            PadGeom(number, blob.x, blob.y, blob.w, blob.h, blob.angle, blob.round, blob.side, hole)
         )
     c = found.body.centroid
     return PartGeom(ref, comment, found.footprint, found.side, c.x, c.y, 0.0, tuple(pads))
@@ -235,11 +235,9 @@ def _copper(
     cu = obs.copper
     unclear: list[Unclear] = []
     for found, part in zip(obs.parts, parts, strict=True):
-        for i, j, metal in found.bridges:  # solder left after desoldering: off unless measured
+        for i, j, metal, on in found.bridges:  # solder left after desoldering: off unless measured
             joined = ((part.ref, part.pads[i].number), (part.ref, part.pads[j].number))
-            unclear.append(
-                Unclear("bridge", found.pads[i].side or found.side, metal, False, joined)
-            )
+            unclear.append(Unclear("bridge", on, metal, False, joined))
     for side in (s for s in _SIDES if s not in cu.rescan):
         # pieces a hair apart are one unclear area (a faint trace breaks up)
         areas = _pieces(union_all([p.buffer(1.0) for p in _pieces(cu.uncertain[side])]))

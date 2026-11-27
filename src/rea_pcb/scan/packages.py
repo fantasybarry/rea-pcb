@@ -50,6 +50,7 @@ class PadBlob:
     h: float
     angle: float
     side: Side | None
+    round: bool = False  # a circle or an oblong with round ends
 
 
 @dataclass(frozen=True)
