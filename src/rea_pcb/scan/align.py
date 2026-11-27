@@ -1,0 +1,166 @@
+"""Put all five scans into one board frame: true mils, top view, y up.
+
+The frame is the backlit scan's own pixel grid converted to mils with the scanner calibration.
+Each other scan is fitted onto it through the holes (and the outline for the first guess). A
+populated scan whose holes are hidden is fitted to its bare scan by image correlation instead.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from shapely.geometry import Polygon
+
+from rea_pcb.model import BoardError
+from rea_pcb.scan.register import (
+    Affine,
+    board_contour,
+    bright_blobs,
+    fit_points,
+    gray,
+    px_to_mils,
+    rect_guesses,
+)
+from rea_pcb.scan.scan_io import Calibration, ScanSet
+
+logger = logging.getLogger(__name__)
+
+_MARGIN_MILS = 50.0
+_REFLECTIVE_HOLE = 236  # grey level: the white lid seen through a hole (silkscreen comes close)
+_ORDER = ("backlit", "bare_top", "bare_bottom", "top", "bottom")
+
+
+@dataclass(frozen=True)
+class Aligned:
+    """Five scans resampled into one raster over the board frame (mils, y up, top view)."""
+
+    name: str
+    px_per_mil: float
+    origin: tuple[float, float]  # frame (x, y) of the raster's top-left pixel
+    images: Mapping[str, np.ndarray]
+    outline: Polygon
+    holes: tuple[tuple[float, float, float], ...]  # x, y, diameter in mils
+    transforms: Mapping[str, Affine]  # frame mils -> that scan's pixels
+
+
+def to_px(a: Aligned, x: float, y: float) -> tuple[int, int]:
+    """Frame mils to (col, row) in the aligned raster."""
+    x0, ytop = a.origin
+    return int(round((x - x0) * a.px_per_mil)), int(round((ytop - y) * a.px_per_mil))
+
+
+def _three(m: np.ndarray) -> np.ndarray:
+    return np.vstack([m, [0.0, 0.0, 1.0]])
+
+
+def _mils_fit_to_px(a: Affine, ppm: float) -> Affine:
+    """A fit onto px_to_mils coordinates (y negated) back to pixel coordinates."""
+    return np.asarray(np.diag([ppm, -ppm]) @ a)
+
+
+def _warp(img: np.ndarray, t: Affine, raster: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    m = (_three(t) @ raster)[:2]
+    lid = tuple(int(v) for v in np.median(img[0], axis=0))
+    return cv2.warpAffine(
+        img, m, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=lid
+    )
+
+
+def _correlate(
+    img: np.ndarray,
+    template: np.ndarray,
+    guesses: list[Affine],
+    ppm: float,
+    raster: np.ndarray,
+    size: tuple[int, int],
+) -> Affine:
+    """Pick the guess whose warp best matches the template, then refine it with ECC."""
+    tgray = gray(template).astype(np.float32)
+    best = max(
+        (_mils_fit_to_px(g, ppm) for g in guesses),
+        key=lambda t: float(
+            cv2.matchTemplate(
+                gray(_warp(img, t, raster, size)).astype(np.float32), tgray, cv2.TM_CCOEFF_NORMED
+            ).max()
+        ),
+    )
+    warp = (_three(best) @ raster)[:2].astype(np.float32)
+    criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 200, 1e-7)
+    try:
+        _, warp = cv2.findTransformECC(
+            tgray,
+            gray(img).astype(np.float32),
+            warp,
+            cv2.MOTION_AFFINE,
+            criteria,
+            np.full(img.shape[:2], 255, np.uint8),
+            5,
+        )
+    except cv2.error as exc:
+        raise BoardError(f"could not line up a populated scan with its bare scan ({exc})") from exc
+    return np.asarray((_three(warp) @ np.linalg.inv(raster))[:2])
+
+
+def align(scans: ScanSet, cal: Calibration) -> Aligned:
+    """Fit every scan onto the backlit frame and resample all five into one raster."""
+    ppm = scans.dpi / 1000
+    back = scans.images["backlit"]
+    height = back.shape[0]
+    contour = board_contour(back, "backlit")
+
+    def frame(px: np.ndarray) -> np.ndarray:
+        pts = np.asarray(px, float).reshape(-1, 2)
+        return np.column_stack(
+            [pts[:, 0] / ppm * cal.scale_x, (height - pts[:, 1]) / ppm * cal.scale_y]
+        )
+
+    outline = Polygon(frame(contour.reshape(-1, 2))).buffer(0).simplify(1.0)
+    if not isinstance(outline, Polygon):
+        raise BoardError("backlit: the board outline is not one piece")
+    blobs = bright_blobs(back, contour)
+    scale = (cal.scale_x + cal.scale_y) / 2
+    holes = tuple(
+        (float(x), float(y), float(d / ppm * scale))
+        for (x, y), d in zip(frame(blobs[:, :2]), blobs[:, 2], strict=True)
+    )
+    frame_holes = np.array([(x, y) for x, y, _ in holes], float).reshape(-1, 2)
+    frame_outline = np.array(outline.exterior.coords, float)
+
+    x0, y0, x1, y1 = outline.bounds
+    origin = (x0 - _MARGIN_MILS, y1 + _MARGIN_MILS)
+    size = (
+        int(np.ceil((x1 - x0 + 2 * _MARGIN_MILS) * ppm)),
+        int(np.ceil((y1 - y0 + 2 * _MARGIN_MILS) * ppm)),
+    )
+    raster = np.array([[1 / ppm, 0, origin[0]], [0, -1 / ppm, origin[1]], [0, 0, 1]])
+
+    transforms: dict[str, Affine] = {
+        "backlit": np.array([[ppm / cal.scale_x, 0, 0], [0, -ppm / cal.scale_y, height]])
+    }
+    images: dict[str, np.ndarray] = {"backlit": _warp(back, transforms["backlit"], raster, size)}
+    for name in _ORDER[1:]:
+        img = scans.images[name]
+        c = board_contour(img, name)
+        guesses = rect_guesses(frame_outline, px_to_mils(c.reshape(-1, 2), ppm), "bottom" in name)
+        found = bright_blobs(img, c, _REFLECTIVE_HOLE)
+        n, fit, rms = 0, guesses[0], 0.0
+        if len(found) >= 3:
+            try:
+                fit, rms, n = fit_points(frame_holes, px_to_mils(found[:, :2], ppm), guesses)
+            except BoardError:
+                n = 0
+        if n >= max(3, len(frame_holes) // 2):
+            transforms[name] = _mils_fit_to_px(fit, ppm)
+            logger.debug("%s: %d holes matched, rms %.2f mil", name, n, rms)
+        elif name in ("top", "bottom"):
+            bare = images[f"bare_{name}"]
+            transforms[name] = _correlate(img, bare, guesses, ppm, raster, size)
+            logger.debug("%s: holes hidden (%d matched), aligned by correlation", name, n)
+        else:
+            raise BoardError(f"{name}: only {n} holes matched the backlit scan; rescan {name}")
+        images[name] = _warp(img, transforms[name], raster, size)
+    return Aligned(scans.name, ppm, origin, images, outline, holes, transforms)

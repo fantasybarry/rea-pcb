@@ -42,6 +42,8 @@ class SynthConfig:
     noise: float = 4.0
     mask: Literal["green", "black"] = "green"
     seed: int = 0
+    shift_mils: float = 0.0  # extra x offset on every scan but backlit (edge tests)
+    hide_holes_when_populated: bool = False  # leads and solder fill the holes
 
 
 def _polys(geom: BaseGeometry) -> Iterator[Polygon]:
@@ -190,6 +192,8 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
                 tw, th = c.text_size_mils(mark, h)
                 if tw < bx2 - bx1:
                     c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
+    if populated and cfg.hide_holes_when_populated:
+        return
     for x, y, d in _holes(model):
         c.fill(Point(x, y).buffer(d / 2), _LID)
 
@@ -217,6 +221,8 @@ def _placement(
     rot = np.array([[math.cos(a), math.sin(a), 0], [-math.sin(a), math.cos(a), 0], [0, 0, 1]])
     scale = np.diag([1 + cfg.scale_error, 1.0, 1.0])
     off = rng.uniform(-100, 100, 2) * c.ppm
+    if name != "backlit":
+        off[0] += cfg.shift_mils * c.ppm
     to_c = np.array([[1, 0, size / 2 + off[0]], [0, 1, size / 2 + off[1]], [0, 0, 1]])
     return to_c @ scale @ rot @ flip @ to0
 
