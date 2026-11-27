@@ -26,3 +26,20 @@ def test_part_counts_are_altium_style(HL_SCH: Path) -> None:
 
 def test_does_not_import_altium_monkey() -> None:
     assert "altium_monkey" not in Path(sch_reader.__file__).read_text()
+
+
+def test_wire_end_on_wire_middle_joins(HL_SCH: Path, tmp_path: Path) -> None:
+    """Altium joins a wire whose end lands mid-wire (a T), even with no junction record."""
+    from rea_pcb.sch_writer import Drawing, Placed, pin_points, write
+    from rea_pcb.symbols import load_symbols
+
+    syms = {s.name: s for s in load_symbols([], [HL_SCH], tmp_path / "lib")}
+    r1 = Placed("R1", 1, syms["Res"], ("1", "2"), "10K", 2000, 3000, 0)
+    c1 = Placed("C1", 1, syms["Cap"], ("1", "2"), "1nF", 3000, 1000, 0)
+    r2, c1p = pin_points(r1)["2"], pin_points(c1)["1"]
+    assert r2[0] < c1p[0]
+    run = (r2, (c1p[0] + 1000, r2[1]))  # passes over c1p's column
+    tee = (c1p, (c1p[0], r2[1]))  # ends in the middle of `run`
+    out = tmp_path / "tee.SchDoc"
+    write(Drawing((r1, c1), (run, tee), (), (), (), ()), out)
+    assert frozenset({("R1", "2"), ("C1", "1")}) in read_sch([out]).groups

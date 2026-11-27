@@ -225,6 +225,9 @@ def read_sch(paths: Sequence[Path]) -> SchView:
                     (_int_field(rec, f"X{k}", 0), _int_field(rec, f"Y{k}", 0))
                     for k in range(1, count + 1)
                 ]
+                if pts:
+                    # Altium joins a wire end that lands mid-wire (a T) without a junction.
+                    interior_connectors.update((pts[0], pts[-1]))
                 for a, b in zip(pts, pts[1:], strict=False):
                     wire_segments.append((a, b))
                     uf.union(("PT", (sheet_idx, a[0], a[1])), ("PT", (sheet_idx, b[0], b[1])))
@@ -256,7 +259,7 @@ def read_sch(paths: Sequence[Path]) -> SchView:
                     interior_connectors.add((lx, ly))
                     label_names.append((net_node, text))
 
-        # Join junctions, pins, ports, and net labels that sit on a wire segment's interior.
+        # Join wire ends, junctions, pins, ports and net labels on a wire segment's interior.
         for a, b in wire_segments:
             node_a: _Node = ("PT", (sheet_idx, a[0], a[1]))
             for pt in interior_connectors:
