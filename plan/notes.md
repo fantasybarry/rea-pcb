@@ -72,3 +72,31 @@ Useful for inner layers and regions, which HL1111_B1 does not have.
   from pin/part swaps: https://www.altium.com/documentation/altium-designer/keeping-schematics-pcb-synchronized
 - REA (`morluto/rea`): software targets only. Searching its tracked files for Altium, KiCad,
   PcbDoc, netlist or schematic found nothing.
+
+## Board capture research (2026-11-26, web, for `plan/scan-spec.md`)
+
+Verified unless marked inference.
+
+- No tool, open or commercial, turns scans of a board into an Altium `.PcbDoc` with components and
+  nets offline. Best existing route into Altium: image -> copper -> Gerber -> CAM Editor
+  "Netlist > Extract" + "Export to PCB": nets and copper, no components
+  (https://www.altium.com/documentation/altium-designer/cam-editor-reverse-engineering-pcbs).
+- 1200 dpi flatbed is about 21 um/pixel and reads most 0402 markings; scan both sides, register,
+  desolder and strip mask where parts hide traces
+  (https://jlcpcb.com/blog/pcb-reverse-engineering-guide,
+  https://hackaday.com/2020/09/01/perfect-photographs-for-pcb-reverse-engineering).
+- 4+ layers need micro-CT (6-layer CT took over 18 hours) or destructive delayering
+  (https://en.wikipedia.org/wiki/PCB_reverse_engineering).
+- "If a drawn connection disagrees with the meter, the meter wins" (JLCPCB guide above). Shops compare
+  a flying-probe netlist with the scan netlist
+  (https://iconnect007.com/article/134608/testing-todd-coming-back-to-lifedesign-recovery/134611/pcb).
+- Open tools are early: re:trace (MIT) self-reports 40-70% trace recovery on synthetic renders
+  (https://github.com/ericrihm/retrace); PCBRE (GPLv2+) undocumented, not working on Windows/macOS
+  (https://github.com/pcbre/pcbre).
+- Datasets: FICS-PCB (31 boards, components), FPIC (93 boards, components + text), PCB-Vision
+  (53 boards). None has copper-trace ground truth for optical scans of 1-2 layer boards
+  (https://eprint.iacr.org/2020/366, https://physicaldb.ece.ufl.edu/?p=370,
+  https://rodare.hzdr.de/record/2704). Inference: an image model would need our own labelled scans.
+- altium-monkey 2026.9.22 has a PcbDoc writer: `add_component`, `add_pad`, `add_track`, `add_via`,
+  `add_region`, `add_net`, `set_outline_vertices_mils`, `save`. Not yet tested by us.
+  `add_net` documents net-name matching as case-insensitive: `GND` and `gnd` are one net in Altium.

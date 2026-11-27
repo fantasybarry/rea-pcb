@@ -1,8 +1,9 @@
-# Task Plan: rea-pcb v1
+# Task Plan: rea-pcb
 
 ## Goal
 
-Turn a redrawn `.PcbDoc` into a readable, netlist-exact schematic in an offline desktop app.
+Turn a physical board into a readable, netlist-exact schematic in an offline desktop app:
+scans -> `.PcbDoc` (scan step) -> `.SchDoc` (v1 step).
 
 ## Phases
 
@@ -10,9 +11,11 @@ Turn a redrawn `.PcbDoc` into a readable, netlist-exact schematic in an offline 
 - [x] Phase 2: Write spec, notes and CLI plan
 - [x] Phase 3: Barry reviews `plan/` and picks an execution method
 - [x] Phase 4: Build the command line (`plan/2026-11-24-cli.md`), Tasks 1-10 (2026-11-26)
-- [ ] Phase 5: A person opens one generated file in Altium  <- current
-- [ ] Phase 6: Plan and build the window
-- [ ] Phase 7: Acceptance on HL1111_B1 (stripped) and two unseen boards
+- [x] Phase 4b: Grill and spec the scan step, physical board -> `.PcbDoc` (`plan/scan-spec.md`, 2026-11-26)
+- [ ] Phase 5: A person opens one generated `.SchDoc` and one test `.PcbDoc` in Altium (scan plan Task 1)  <- current
+- [ ] Phase 5b: Build `rea-pcb scan` (`plan/2026-11-26-scan.md`, Tasks 1-10, synthetic scans)
+- [ ] Phase 6: Plan and build the window, covering both steps
+- [ ] Phase 7: Acceptance: v1 on HL1111_B1 (stripped) and two unseen boards; scan step on real scans (scan plan Task 11)
 
 ## Decisions Made
 
