@@ -316,6 +316,15 @@ def _owner(pad: _Pad, bodies: Sequence[tuple[Side, Polygon]]) -> int | None:
     return under[0] if under else None
 
 
+def _number(
+    blobs: Sequence[PadBlob], package: str, pin1: tuple[float, float] | None, side: Side
+) -> tuple[str, ...] | None:
+    """Pad numbers by package convention; an unrecognised package has none to follow."""
+    if package.startswith("UNKNOWN"):
+        return None
+    return number_pads(blobs, package, pin1, side)
+
+
 def find_parts(
     a: Aligned, cu: CopperResult, holes: Sequence[Hole], footprints: Sequence[Footprint]
 ) -> tuple[FoundPart, ...]:
@@ -341,7 +350,7 @@ def find_parts(
         if lib is not None:
             footprint, numbers = lib
         else:
-            footprint, numbers = package, number_pads(blobs, package, pin1, side)
+            footprint, numbers = package, _number(blobs, package, pin1, side)
         local = {i: n for n, i in enumerate(idx)}
         own_bridges = tuple(
             (local[i], local[j], m, bs) for i, j, m, bs in bridges if i in local and j in local

@@ -57,8 +57,8 @@ def test_hl1111_every_part_with_its_pads(
 def test_numbers_match_where_given(hl_model: PcbModel, hl_aligned: Aligned, hl_scans: Path) -> None:
     pairs = _pairs(_found(hl_aligned), frame_model(hl_model, hl_scans))
     for ref, (found, truth) in pairs.items():
-        if ref in ("J1", "J3"):  # pads on both sides: a person numbers them
-            assert found.numbers is None, ref
+        if ref in ("J1", "J3") or found.package.startswith("UNKNOWN"):
+            assert found.numbers is None, ref  # both sides, or no known package: a person numbers
         elif len(found.pads) >= 3 or ref.startswith("D"):
             assert found.numbers == truth, (ref, found.package)
     assert pairs["U5"][0].package == "SOP8" and pairs["U3"][0].package == "SOT223"
