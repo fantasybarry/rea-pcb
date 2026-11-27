@@ -9,6 +9,7 @@ import pytest
 
 from rea_pcb.model import Board
 from rea_pcb.pcb_model import PcbModel
+from rea_pcb.scan.align import Aligned
 
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
@@ -57,6 +58,17 @@ def hl_scans(hl_model: PcbModel, tmp_path_factory: pytest.TempPathFactory) -> Pa
     from synth import SynthConfig, render_scans
 
     return render_scans(hl_model, tmp_path_factory.mktemp("hl_scans"), SynthConfig())
+
+
+@pytest.fixture(scope="session")
+def hl_aligned(hl_scans: Path) -> Aligned:
+    """hl_scans aligned into the board frame with the right calibration."""
+    from synth import SynthConfig, calibration_for
+
+    from rea_pcb.scan.align import align
+    from rea_pcb.scan.scan_io import load_scans
+
+    return align(load_scans(hl_scans), calibration_for(SynthConfig()))
 
 
 def strip_answers(board: Board) -> Board:

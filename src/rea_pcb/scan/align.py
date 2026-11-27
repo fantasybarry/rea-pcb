@@ -13,7 +13,9 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from shapely.geometry import Polygon
+from shapely import union_all
+from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
+from shapely.geometry.base import BaseGeometry
 
 from rea_pcb.model import BoardError
 from rea_pcb.scan.register import (
@@ -51,6 +53,60 @@ def to_px(a: Aligned, x: float, y: float) -> tuple[int, int]:
     """Frame mils to (col, row) in the aligned raster."""
     x0, ytop = a.origin
     return int(round((x - x0) * a.px_per_mil)), int(round((ytop - y) * a.px_per_mil))
+
+
+def _polys(geom: BaseGeometry) -> list[Polygon]:
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, MultiPolygon | GeometryCollection):
+        return [p for g in geom.geoms for p in _polys(g)]
+    return []
+
+
+def geom_to_mask(a: Aligned, geom: BaseGeometry) -> np.ndarray:
+    """Rasterise frame geometry into a uint8 mask (255 inside) on the aligned grid."""
+    mask = np.zeros(a.images["backlit"].shape[:2], np.uint8)
+    x0, ytop = a.origin
+    for poly in _polys(geom):
+        rings = [poly.exterior, *poly.interiors]
+        pts = [
+            np.round(
+                [((x - x0) * a.px_per_mil, (ytop - y) * a.px_per_mil) for x, y in r.coords]
+            ).astype(np.int32)
+            for r in rings
+        ]
+        cv2.fillPoly(mask, pts, 255)
+    return mask
+
+
+def mask_to_geom(a: Aligned, mask: np.ndarray) -> BaseGeometry:
+    """Vectorise a mask into frame polygons; pixels count as squares, so diagonals touch."""
+    contours, hierarchy = cv2.findContours(
+        (mask > 0).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if hierarchy is None:
+        return Polygon()
+    x0, ytop = a.origin
+    ppm = a.px_per_mil
+
+    def ring(c: np.ndarray) -> list[tuple[float, float]]:
+        return [(x0 + u / ppm, ytop - v / ppm) for u, v in c.reshape(-1, 2)]
+
+    polys = []
+    for i, c in enumerate(contours):
+        if hierarchy[0][i][3] != -1:
+            continue
+        holes = [
+            ring(contours[j])
+            for j in range(len(contours))
+            if hierarchy[0][j][3] == i and len(contours[j]) >= 3
+        ]
+        shell = ring(c)
+        poly = Polygon(shell, holes) if len(shell) >= 3 else Polygon()
+        polys.append(
+            poly.buffer(0.6 / ppm) if len(shell) >= 3 else Point(*shell[0]).buffer(0.6 / ppm)
+        )
+    return union_all(polys) if polys else Polygon()
 
 
 def _three(m: np.ndarray) -> np.ndarray:

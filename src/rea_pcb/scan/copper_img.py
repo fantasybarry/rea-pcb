@@ -1,0 +1,124 @@
+"""Copper per side from the bare scans (mask left on), plus what the image cannot decide.
+
+Per side: bright metal is split by stroke width into silkscreen (thin, uncertain) and exposed
+pads (copper). The rest of the mask area is split into copper and laminate by 2-cluster k-means
+in Lab; pixels halfway between the clusters are uncertain unless they are only an edge band.
+A side whose clusters are too close in colour asks for the mask to be stripped and rescanned.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from shapely import union_all
+from shapely.geometry import Point
+from shapely.geometry.base import BaseGeometry
+
+from rea_pcb.pcb_model import Side
+from rea_pcb.scan.align import Aligned, geom_to_mask, mask_to_geom
+
+logger = logging.getLogger(__name__)
+
+# ponytail: tuned on synthetic scans; retune all four on the first real scans (scan plan Task 11)
+MIN_CONTRAST = 12.0  # Lab distance between the copper and laminate clusters
+SILK_MAX_STROKE_MILS = 12.0  # bright strokes thinner than this are silkscreen, not pads
+_BRIGHT_L, _MAX_CHROMA = 165, 25  # silver pads and silkscreen (OpenCV 8-bit Lab)
+_GOLD_L, _GOLD_B = 150, 35  # ENIG pads: bright and yellow
+_HALF_BAND = 0.2  # |t - 0.5| below this is undecided
+_EDGE_PX = 3  # undecided regions thinner than this are just blurred edges
+_SIDES: tuple[Side, Side] = ("top", "bottom")
+
+
+@dataclass(frozen=True)
+class CopperResult:
+    """Copper (including exposed pads), exposed pads alone, and undecided areas, per side."""
+
+    copper: Mapping[Side, BaseGeometry]
+    exposed: Mapping[Side, BaseGeometry]
+    uncertain: Mapping[Side, BaseGeometry]
+    rescan: tuple[Side, ...]
+
+
+def _disk(px: int) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
+
+
+def _split_bright(bright: np.ndarray, ppm: float) -> tuple[np.ndarray, np.ndarray]:
+    """Bright components -> (pads, silkscreen) masks by their widest stroke."""
+    n, labels = cv2.connectedComponents(bright)
+    half_width = cv2.distanceTransform(bright, cv2.DIST_L2, 3)
+    widest = np.zeros(n, np.float32)
+    np.maximum.at(widest, labels.ravel(), half_width.ravel())
+    thin = 2 * widest / ppm < SILK_MAX_STROKE_MILS
+    thin[0] = False
+    silk = thin[labels] & (bright > 0)
+    pads = (bright > 0) & ~silk
+    return pads.astype(np.uint8) * 255, silk.astype(np.uint8) * 255
+
+
+def _side(
+    a: Aligned, side: Side, inside: np.ndarray, holes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    lab = cv2.cvtColor(a.images[f"bare_{side}"], cv2.COLOR_RGB2LAB)
+    lum = lab[..., 0].astype(np.int16)
+    da = lab[..., 1].astype(np.int16) - 128
+    db = lab[..., 2].astype(np.int16) - 128
+    chroma = np.hypot(da, db)
+    metal = ((lum > _BRIGHT_L) & (chroma < _MAX_CHROMA)) | ((lum > _GOLD_L) & (db > _GOLD_B))
+    bright = (metal & (inside > 0) & (holes == 0)).astype(np.uint8) * 255
+    pads, silk = _split_bright(bright, a.px_per_mil)
+    pads = cv2.dilate(pads, _disk(2))  # the blurred rim of a pad is still the pad
+    silk = cv2.dilate(silk, _disk(2)) & ~pads
+    area = (inside > 0) & (holes == 0) & (pads == 0) & (silk == 0)
+
+    pixels = lab[area].astype(np.float32)
+    cv2.setRNGSeed(0)
+    sample = pixels[:: max(1, len(pixels) // 60000)]
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 50, 0.1)
+    _, _, centres = cv2.kmeans(sample, 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+    lam, cu = sorted(centres, key=lambda c: float(c[0]))
+    contrast = float(np.linalg.norm(cu - lam))
+    if contrast < MIN_CONTRAST:
+        logger.warning(
+            "%s: copper contrast %.1f < %.1f, asking for a rescan", side, contrast, MIN_CONTRAST
+        )
+        return pads, pads * 0, (area | (silk > 0)).astype(np.uint8) * 255, True
+
+    d = cu - lam
+    t = np.zeros(lum.shape, np.float32)
+    t[area] = (pixels - lam) @ d / float(d @ d)
+    undecided = (area & (np.abs(t - 0.5) < _HALF_BAND)).astype(np.uint8) * 255
+    undecided = cv2.morphologyEx(undecided, cv2.MORPH_OPEN, _disk(_EDGE_PX // 2 + 1))
+    copper = (area & (t > 0.5) & (undecided == 0)) | (pads > 0)
+    uncertain = ((undecided > 0) | (silk > 0)) & ~copper
+    logger.debug("%s: contrast %.1f", side, contrast)
+    return (
+        copper.astype(np.uint8) * 255,
+        pads,
+        uncertain.astype(np.uint8) * 255,
+        False,
+    )
+
+
+def find_copper(a: Aligned) -> CopperResult:
+    """Find copper on both sides of the aligned bare scans."""
+    inside = cv2.erode(geom_to_mask(a, a.outline), _disk(3))
+    holes = geom_to_mask(
+        a, union_all([Point(x, y).buffer(d / 2 + 2 / a.px_per_mil) for x, y, d in a.holes])
+    )
+    copper: dict[Side, BaseGeometry] = {}
+    exposed: dict[Side, BaseGeometry] = {}
+    uncertain: dict[Side, BaseGeometry] = {}
+    rescan: list[Side] = []
+    for side in _SIDES:
+        cu, pads, unc, ask = _side(a, side, inside, holes)
+        copper[side] = mask_to_geom(a, cu)
+        exposed[side] = mask_to_geom(a, pads)
+        uncertain[side] = mask_to_geom(a, unc)
+        if ask:
+            rescan.append(side)
+    return CopperResult(copper, exposed, uncertain, tuple(rescan))

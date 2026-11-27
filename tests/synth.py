@@ -17,18 +17,39 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from shapely import union_all
-from shapely.geometry import GeometryCollection, MultiPoint, MultiPolygon, Point, Polygon, box
+from shapely.affinity import affine_transform
+from shapely.geometry import (
+    GeometryCollection,
+    LineString,
+    MultiPoint,
+    MultiPolygon,
+    Point,
+    Polygon,
+    box,
+)
 from shapely.geometry.base import BaseGeometry
 
-from rea_pcb.pcb_model import PartGeom, PcbModel, Side, pad_polygon
-from rea_pcb.scan.scan_io import SCAN_NAMES
+from rea_pcb.pcb_model import PadGeom, PartGeom, PcbModel, Side, ViaGeom, pad_polygon
+from rea_pcb.scan.scan_io import SCAN_NAMES, Calibration
 
 _LID = (246, 246, 244)
 _SILVER = (192, 192, 186)
+_GOLD = (214, 176, 70)
 _SILK = (238, 238, 232)
 _MASKS = {"green": ((24, 84, 36), (72, 142, 64)), "black": ((22, 22, 24), (30, 30, 32))}
 _PAD_PX = 20
 _MARGIN_MILS = 300.0
+
+
+@dataclass(frozen=True)
+class Plant:
+    """A planted defect on one side's scans, in model mils: silkscreen text or a faint trace."""
+
+    kind: Literal["silk", "faint"]
+    side: Side
+    points: tuple[tuple[float, float], ...]  # silk: (top-left,); faint: (start, end)
+    text: str = "ABC"
+    width: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +65,8 @@ class SynthConfig:
     seed: int = 0
     shift_mils: float = 0.0  # extra x offset on every scan but backlit (edge tests)
     hide_holes_when_populated: bool = False  # leads and solder fill the holes
+    finish: Literal["hasl", "enig"] = "hasl"  # silver or gold exposed pads
+    plants: tuple[Plant, ...] = ()
 
 
 def _polys(geom: BaseGeometry) -> Iterator[Polygon]:
@@ -152,7 +175,12 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
     vias = [Point(v.x, v.y).buffer(v.diameter / 2) for v in model.vias]
     pads = _side_pads(model, side)
     c.fill(union_all([model.copper[side], pads, *vias]), copper)
-    c.fill(pads, _SILVER)
+    mid = tuple((a + b) // 2 for a, b in zip(laminate, copper, strict=True))
+    for plant in (p for p in cfg.plants if p.side == side and p.kind == "faint"):
+        c.fill(LineString(plant.points).buffer(plant.width / 2), mid)  # under the pads
+    c.fill(pads, _GOLD if cfg.finish == "enig" else _SILVER)
+    for plant in (p for p in cfg.plants if p.side == side and p.kind == "silk"):
+        c.text(plant.text, *plant.points[0], 40, _SILK, mirror)
     parts = [p for p in model.parts if p.side == side]
     bodies = {p.ref: body_polygon(p) for p in parts}
     obstacles = union_all([model.copper[side], pads, *bodies.values()]).buffer(10)
@@ -260,3 +288,46 @@ def to_frame(folder: Path, x: float, y: float) -> tuple[float, float]:
     col, row = a @ np.array([x, y, 1.0])
     ppm = t["dpi"] / 1000
     return float(col / (ppm * (1 + t["scale_error"]))), float((t["backlit"]["height"] - row) / ppm)
+
+
+def calibration_for(cfg: SynthConfig) -> Calibration:
+    """The calibration a person would measure for these synthetic scans."""
+    return Calibration("synthetic", 1 / (1 + cfg.scale_error), 1.0)
+
+
+def frame_model(model: PcbModel, folder: Path) -> PcbModel:
+    """The model moved into the board frame of these scans (a rotation and a shift)."""
+    pts = [(0.0, 0.0), (1000.0, 0.0), (0.0, 1000.0)]
+    (ox, oy), (ax, ay), (bx, by) = (to_frame(folder, x, y) for x, y in pts)
+    a, d, b, e = (ax - ox) / 1000, (ay - oy) / 1000, (bx - ox) / 1000, (by - oy) / 1000
+    turn = math.degrees(math.atan2(d, a))
+
+    def move(x: float, y: float) -> tuple[float, float]:
+        return a * x + b * y + ox, d * x + e * y + oy
+
+    def pad(p: PadGeom) -> PadGeom:
+        x, y = move(p.x, p.y)
+        return PadGeom(p.number, x, y, p.w, p.h, p.rotation + turn, p.round, p.side, p.hole)
+
+    parts = tuple(
+        PartGeom(
+            q.ref,
+            q.comment,
+            q.footprint,
+            q.side,
+            *move(q.x, q.y),
+            q.rotation + turn,
+            tuple(pad(p) for p in q.pads),
+        )
+        for q in model.parts
+    )
+    m = [a, b, d, e, ox, oy]
+    outline = affine_transform(model.outline, m)
+    assert isinstance(outline, Polygon)
+    return PcbModel(
+        model.name,
+        outline,
+        parts,
+        {side: affine_transform(g, m) for side, g in model.copper.items()},
+        tuple(ViaGeom(*move(v.x, v.y), v.diameter, v.hole) for v in model.vias),
+    )
