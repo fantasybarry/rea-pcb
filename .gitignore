@@ -1,0 +1,22 @@
+# Client / sample Altium files (never commit)
+samples/
+out/
+*.PcbDoc
+*.SchDoc
+*.SchLib
+*.pcbdoc
+*.schdoc
+*.schlib
+
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+.claude/
