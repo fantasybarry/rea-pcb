@@ -237,6 +237,8 @@ def _place_power_pins(
     cfg: LayoutConfig,
 ) -> None:
     foreign = frozenset(all_pin_pts - {pt for pt, _ in sheet_pins})
+    # Stubs may touch this net's own wires; only other nets' wires block them.
+    other_net_segs = list(committed_segs)
     for pt, owner in _collapse_adjacent_pins(sheet_pins, wires, committed_segs):
         primary = _stub_dirs(pt, owner)[0]
         orient = _pin_dir_to_orient(*primary)
@@ -248,7 +250,7 @@ def _place_power_pins(
             cand = (pt[0] + primary[0] * length, pt[1] + primary[1] * length)
             seg = (pt, cand) if length > 0 else None
             if seg and not _segment_clear(
-                seg, frozenset({pt}), foreign, other_boxes, t_boxes, committed_segs
+                seg, frozenset({pt}), foreign, other_boxes, t_boxes, other_net_segs
             ):
                 continue
             if fallback is None:
@@ -278,6 +280,8 @@ def _place_label_pins(
     committed_segs: list[_Segment],
     cfg: LayoutConfig,
 ) -> None:
+    # Stubs may touch this net's own wires; only other nets' wires block them.
+    other_net_segs = list(committed_segs)
     for pt, owner in _collapse_adjacent_pins(sheet_pins, wires, committed_segs):
         is_vert = _is_vertical_two_sided(owner)
         other_boxes = [b for k, b in part_box_map.items() if k != (owner.ref, owner.unit)]
@@ -288,7 +292,7 @@ def _place_label_pins(
                 cand = (pt[0] + dx * length, pt[1] + dy * length)
                 seg = (pt, cand)
                 if not _segment_clear(
-                    seg, frozenset({pt}), foreign, other_boxes, t_boxes, committed_segs
+                    seg, frozenset({pt}), foreign, other_boxes, t_boxes, other_net_segs
                 ):
                     continue
                 rot_opts: tuple[int, ...]

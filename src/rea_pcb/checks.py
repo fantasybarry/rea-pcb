@@ -114,9 +114,11 @@ def check_sheet_drawing(
         for text, x, y, rot in drawing.labels
     ]
     for label_id, nbox in net_texts:
-        for pi, tbox in zip(drawing.parts, text_boxes, strict=True):
+        for pi, tbox, bbox in zip(drawing.parts, text_boxes, body_boxes, strict=True):
             if boxes_overlap(nbox, tbox):
                 errors.append(f"Overlapping text: {label_id} and {pi.ref}")
+            if boxes_overlap(nbox, bbox):
+                errors.append(f"Net text over symbol: {label_id} and {pi.ref}")
     for i in range(len(net_texts)):
         id_a, box_a = net_texts[i]
         for j in range(i + 1, len(net_texts)):

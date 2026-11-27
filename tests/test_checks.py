@@ -119,3 +119,14 @@ def test_part_count_one_fault(HL_PCB: Path, HL_SCH: Path, tmp_path: Path) -> Non
     )
     errs = check_drawing(b, replace(view, parts=bad_parts), drawing, cfg)
     assert any("C2" in e and "PartCount" in e for e in errs)
+
+
+def test_net_text_over_symbol_fault(HL_PCB: Path, HL_SCH: Path, tmp_path: Path) -> None:
+    from rea_pcb.sch_writer import bounds
+
+    b, _, cfg, drawing, view = _clean_hl(HL_PCB, HL_SCH, tmp_path)
+    u5 = next(p for p in drawing.parts if p.ref == "U5")
+    x1, y1, _, _ = bounds(u5)
+    bad = replace(drawing, labels=(*drawing.labels, ("NetX", x1 + 100, y1 + 10, 0)))
+    errs = check_drawing(b, view, bad, cfg)
+    assert any("NetX" in e and "U5" in e for e in errs)
