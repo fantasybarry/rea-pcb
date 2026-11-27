@@ -58,15 +58,18 @@ def _long_top_track(pcb: Path, model: PcbModel) -> tuple[float, float]:
     raise AssertionError("no long horizontal top track")
 
 
-def test_silkscreen_over_a_trace_is_uncertain_not_a_cut(
+def test_silkscreen_over_a_trace_does_not_cut_it(
     HL_PCB: Path, hl_model: PcbModel, tmp_path: Path
 ) -> None:
     mx, my = _long_top_track(HL_PCB, hl_model)
     plant = Plant("silk", "top", ((mx - 40, my + 20),), text="AB8")
     a, frame = _scan(hl_model, tmp_path, SynthConfig(plants=(plant,)))
     cu = find_copper(a)
-    assert _groups(frame, _optimistic(cu)) == find_groups(board_from_model(hl_model))
-    assert cu.uncertain["top"].distance(Point(*to_frame(tmp_path, mx, my))) < 25
+    truth = find_groups(board_from_model(hl_model))
+    assert _groups(frame, _optimistic(cu)) == truth
+    assert _groups(frame, _pessimistic(cu)) == truth  # inferred from across the strokes
+    centre = Point(*to_frame(tmp_path, mx, my))
+    assert cu.copper["top"].contains(centre)
 
 
 def _close_pads_of_two_nets(model: PcbModel) -> tuple[PadKey, PadKey, LineString]:
@@ -112,3 +115,13 @@ def test_gold_pads_are_copper(hl_model: PcbModel, tmp_path: Path) -> None:
 def test_black_mask_asks_for_rescan(hl_model: PcbModel, tmp_path: Path, mask: str) -> None:
     a, _ = _scan(hl_model, tmp_path, SynthConfig(mask=mask))  # type: ignore[arg-type]
     assert find_copper(a).rescan == ("top", "bottom")
+
+
+def test_silkscreen_across_a_gap_never_bridges_it(hl_model: PcbModel, tmp_path: Path) -> None:
+    ka, kb, seg = _close_pads_of_two_nets(hl_model)
+    mid = seg.interpolate(0.5, normalized=True)
+    plant = Plant("silk", "top", ((mid.x - 30, mid.y + 15),), text="H11")
+    a, frame = _scan(hl_model, tmp_path, SynthConfig(plants=(plant,)))
+    cu = find_copper(a)
+    joined = next(g for g in _groups(frame, _optimistic(cu)) if ka in g)
+    assert kb not in joined

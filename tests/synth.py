@@ -179,7 +179,11 @@ def _marking(part: PartGeom) -> str | None:
     return word if word.isascii() else None
 
 
-def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: SynthConfig) -> None:
+def _draw_side(
+    c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: SynthConfig
+) -> dict[str, str]:
+    """Draw one side; return what text was drawn: {ref: designator or marking}."""
+    drawn: dict[str, str] = {}
     laminate, copper = _MASKS[cfg.mask]
     mirror = cfg.flip_axis if side == "bottom" else None
     c.fill(model.outline, laminate)
@@ -196,14 +200,34 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
         c.fill(LineString(plant.points).buffer(plant.width / 2), _SILVER)  # solder left behind
     parts = [p for p in model.parts if p.side == side]
     bodies = {p.ref: body_polygon(p) for p in parts}
-    obstacles = union_all([model.copper[side], pads, *bodies.values()]).buffer(10)
+    obstacles = union_all([pads, *bodies.values()]).buffer(10)  # silkscreen may cross traces
     for part in parts:  # silkscreen designator in the first free spot around the body
-        tw, th = c.text_size_mils(part.ref, 40)
         x1, y1, x2, y2 = bodies[part.ref].bounds
-        spots = [(x1, y2 + 25 + th), (x1, y1 - 25), (x1 - 25 - tw, y2), (x2 + 25, y2)]
-        for sx, sy in spots:
-            if not box(sx, sy - th, sx + tw, sy).intersects(obstacles):
-                c.text(part.ref, sx, sy, 40, _SILK, mirror)
+        done = False
+        for h in (40.0, 32.0):
+            tw, th = c.text_size_mils(part.ref, h)
+            for gap in (20.0, 45.0, 75.0):
+                spots = [
+                    (x1, y2 + gap + th),
+                    (x1, y1 - gap),
+                    (x1 - gap - tw, y2),
+                    (x2 + gap, y2),
+                    (x2 - tw, y2 + gap + th),
+                    (x2 - tw, y1 - gap),
+                    (x1 - gap - tw, y1 + th),
+                    (x2 + gap, y1 + th),
+                ]
+                for sx, sy in spots:
+                    spot = box(sx, sy - th, sx + tw, sy)
+                    if model.outline.buffer(-10).contains(spot) and not spot.intersects(obstacles):
+                        c.text(part.ref, sx, sy, h, _SILK, mirror)
+                        obstacles = obstacles.union(spot.buffer(10))
+                        drawn[f"designator:{part.ref}"] = part.ref
+                        done = True
+                        break
+                if done:
+                    break
+            if done:
                 break
     if not (populated and cfg.hide_holes_when_populated):
         for x, y, d in _holes(model, cfg):  # before the bodies: a body hides the hole under it
@@ -239,6 +263,8 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
                 tw, th = c.text_size_mils(mark, h)
                 if tw < bx2 - bx1:
                     c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
+                    drawn[f"marking:{part.ref}"] = mark
+    return drawn
 
 
 def _draw_backlit(c: _Canvas, model: PcbModel, cfg: SynthConfig) -> None:
@@ -283,7 +309,11 @@ def render_scans(model: PcbModel, folder: Path, cfg: SynthConfig) -> Path:
             _draw_backlit(c, model, cfg)
         else:
             side: Side = "bottom" if name.endswith("bottom") else "top"
-            _draw_side(c, model, side, not name.startswith("bare"), cfg)
+            drawn = _draw_side(c, model, side, not name.startswith("bare"), cfg)
+            if not name.startswith("bare"):
+                text = truth.setdefault("text", {})
+                assert isinstance(text, dict)
+                text.update(drawn)
         size = int(math.hypot(c.w, c.h) + 2 * _MARGIN_MILS * ppm)
         m = _placement(c, name, k, cfg, rng, size)
         img = cv2.warpAffine(c.img, m[:2], (size, size), flags=cv2.INTER_LINEAR, borderValue=_LID)

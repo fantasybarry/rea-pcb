@@ -1,9 +1,10 @@
 """Copper per side from the bare scans (mask left on), plus what the image cannot decide.
 
-Per side: bright metal is split by stroke width into silkscreen (thin, uncertain) and exposed
-pads (copper). The rest of the mask area is split into copper and laminate by 2-cluster k-means
-in Lab; pixels halfway between the clusters are uncertain unless they are only an edge band.
-A side whose clusters are too close in colour asks for the mask to be stripped and rescanned.
+Per side: bright metal is split by stroke width into silkscreen (thin) and exposed pads
+(copper). The rest of the mask area is split into copper and laminate by 2-cluster k-means in
+Lab; pixels halfway between the clusters are uncertain unless they are only an edge band. What
+lies under silkscreen is judged from across each stroke (see _under_silk). A side whose clusters
+are too close in colour asks for the mask to be stripped and rescanned.
 """
 
 from __future__ import annotations
@@ -60,6 +61,70 @@ def _split_bright(bright: np.ndarray, ppm: float) -> tuple[np.ndarray, np.ndarra
     return pads.astype(np.uint8) * 255, silk.astype(np.uint8) * 255
 
 
+def _first_outside(
+    silk: np.ndarray,
+    copper: np.ndarray,
+    laminate: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    uy: np.ndarray,
+    ux: np.ndarray,
+) -> np.ndarray:
+    """Class of the first pixel outside the strokes, walking from (ys, xs) along (uy, ux).
+
+    1 copper, 0 laminate, 2 anything else, -1 not reached within 40 px.
+    """
+    h, w = silk.shape
+    found = np.full(len(ys), -1, np.int8)
+    for step in range(1, 40):
+        qy = np.clip(np.round(ys + uy * step).astype(int), 0, h - 1)
+        qx = np.clip(np.round(xs + ux * step).astype(int), 0, w - 1)
+        leave = (found == -1) & ~silk[qy, qx]
+        found[leave] = np.where(copper[qy, qx], 1, np.where(laminate[qy, qx], 0, 2))[leave]
+        if not (found == -1).any():
+            break
+    return found
+
+
+def _under_silk(
+    silk: np.ndarray, copper: np.ndarray, laminate: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """What lies under silkscreen strokes, judged straight across each stroke, then along it.
+
+    Across: the nearest pixel outside the stroke, and the first one past the stroke going on
+    straight. Copper on both sides -> copper (a trace crossed by a letter stays whole); laminate
+    on both -> laminate (a letter lying across a gap never bridges it). Only when the two sides
+    differ, look along the stroke: copper at both ends -> copper (a letter's bar lying on a
+    trace), laminate at both ends -> laminate. Anything else stays undecided.
+    """
+    _, labels = cv2.distanceTransformWithLabels(
+        silk.astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    zr, zc = np.nonzero(~silk)  # label k is the k-th pixel outside the strokes, raster order
+    ys, xs = np.nonzero(silk)
+    k = labels[ys, xs] - 1
+    ny, nx = zr[k], zc[k]
+    dy, dx = (ys - ny).astype(np.float32), (xs - nx).astype(np.float32)
+    norm = np.maximum(np.hypot(dy, dx), 1e-6)
+    uy, ux = dy / norm, dx / norm
+    near = np.where(copper[ny, nx], 1, np.where(laminate[ny, nx], 0, 2))
+    far = _first_outside(silk, copper, laminate, ys, xs, uy, ux)
+    cu_px = (near == 1) & (far == 1)
+    lam_px = (near == 0) & (far == 0)
+    mixed = ~cu_px & ~lam_px & (near != 2) & (far != 2)
+    if mixed.any():
+        my, mx = ys[mixed], xs[mixed]
+        a = _first_outside(silk, copper, laminate, my, mx, -ux[mixed], uy[mixed])
+        b = _first_outside(silk, copper, laminate, my, mx, ux[mixed], -uy[mixed])
+        cu_px[mixed] = (a == 1) & (b == 1)
+        lam_px[mixed] = (a == 0) & (b == 0)
+    cu = np.zeros(silk.shape, bool)
+    lam = np.zeros(silk.shape, bool)
+    cu[ys, xs] = cu_px
+    lam[ys, xs] = lam_px
+    return cu, lam
+
+
 def _side(
     a: Aligned, side: Side, inside: np.ndarray, holes: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
@@ -94,7 +159,13 @@ def _side(
     undecided = (area & (np.abs(t - 0.5) < _HALF_BAND)).astype(np.uint8) * 255
     undecided = cv2.morphologyEx(undecided, cv2.MORPH_OPEN, _disk(_EDGE_PX // 2 + 1))
     copper = (area & (t > 0.5) & (undecided == 0)) | (pads > 0)
-    uncertain = ((undecided > 0) | (silk > 0)) & ~copper
+    laminate = area & (t <= 0.5) & (undecided == 0)
+    plated = copper | (holes > 0)  # a hole's own wall counts as copper next to a stroke
+    under_cu, under_lam = _under_silk(silk > 0, plated, laminate)
+    copper |= under_cu
+    unsure_silk = (silk > 0) & ~under_cu & ~under_lam
+    unsure_silk = cv2.morphologyEx(unsure_silk.astype(np.uint8) * 255, cv2.MORPH_OPEN, _disk(1))
+    uncertain = ((undecided > 0) | (unsure_silk > 0)) & ~copper
     logger.debug("%s: contrast %.1f", side, contrast)
     return (
         copper.astype(np.uint8) * 255,
