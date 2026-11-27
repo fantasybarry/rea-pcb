@@ -56,6 +56,8 @@ port, 22 no-ERC, 25 net label, 27 wire, 29 junction, 34 designator, 41 parameter
 
 - Pin owner component index = `OwnerIndex + 1` (137/137).
 - Missing `OwnerPartId` on a pin = shared by all units.
+- A wire end, pin, port, label or junction on a wire's interior joins that wire. Two wires crossing mid-segment do not join.
+- A rectangle without `Color`/`AreaColor` reopens as solid black. Generic boxes use #800000 border, #FFFFB0 fill.
 - Pin hotspot = Location + PinLength along `PinConglomerate & 3` (0 right, 1 up, 2 left, 3 down).
 - Hidden pin = `PinConglomerate & 4`.
 

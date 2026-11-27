@@ -8,9 +8,9 @@ Turn a redrawn `.PcbDoc` into a readable, netlist-exact schematic in an offline 
 
 - [x] Phase 1: Interview and feasibility probes (2026-11-24)
 - [x] Phase 2: Write spec, notes and CLI plan
-- [ ] Phase 3: Barry reviews `plan/` and picks an execution method  <- current
-- [ ] Phase 4: Build the command line (`plan/2026-11-24-cli.md`)
-- [ ] Phase 5: A person opens one generated file in Altium
+- [x] Phase 3: Barry reviews `plan/` and picks an execution method
+- [x] Phase 4: Build the command line (`plan/2026-11-24-cli.md`), Tasks 1-10 (2026-11-26)
+- [ ] Phase 5: A person opens one generated file in Altium  <- current
 - [ ] Phase 6: Plan and build the window
 - [ ] Phase 7: Acceptance on HL1111_B1 (stripped) and two unseen boards
 
@@ -35,4 +35,10 @@ See "Traps found" in `plan/notes.md`.
 
 ## Status
 
-**Phase 3.** No product code exists. Nothing is committed.
+**Phase 5.** The command line is built and committed on `feat/cli` (70 tests pass, 1 skipped:
+BG0249 is not on disk). No generated file has been opened in Altium yet.
+
+Open after the 2026-11-26 review: parts are never rotated (decap orientation is mixed), the top
+third of the A3 sheet stays empty, and the SVG overlap test ignores symbol pin names, so unhidden
+power pins can overlap body text (U1). pillow 12.3.0 and lxml 6.0.2, pulled in by altium-monkey,
+have known CVEs with fixes in 13.0.0 and 6.1.0.
