@@ -20,3 +20,6 @@ build/
 *.egg-info/
 .DS_Store
 .claude/
+
+# Board scans are client data (never commit)
+scans/
