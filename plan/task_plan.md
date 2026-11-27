@@ -13,7 +13,7 @@ scans -> `.PcbDoc` (scan step) -> `.SchDoc` (v1 step).
 - [x] Phase 4: Build the command line (`plan/2026-11-24-cli.md`), Tasks 1-10 (2026-11-26)
 - [x] Phase 4b: Grill and spec the scan step, physical board -> `.PcbDoc` (`plan/scan-spec.md`, 2026-11-26)
 - [ ] Phase 5: A person opens one generated `.SchDoc` and one test `.PcbDoc` in Altium (scan plan Task 1)  <- current
-- [ ] Phase 5b: Build `rea-pcb scan` (`plan/2026-11-26-scan.md`, Tasks 1-10, synthetic scans)
+- [x] Phase 5b: Build `rea-pcb scan` (`plan/2026-11-26-scan.md`, Tasks 1-10, synthetic scans; branch `feat/scan`, 2026-11-27)
 - [ ] Phase 6: Plan and build the window, covering both steps
 - [ ] Phase 7: Acceptance: v1 on HL1111_B1 (stripped) and two unseen boards; scan step on real scans (scan plan Task 11)
 

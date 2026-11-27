@@ -115,3 +115,29 @@ Verified unless marked inference.
 - pillow and lxml cannot be raised past their known CVEs (fixes: pillow 13.0.0, lxml 6.1.0):
   altium-monkey 2026.9.22 pins `pillow==12.3.0` and `lxml==6.0.2` exactly. Needs a newer
   altium-monkey release, or an override we would have to test ourselves.
+
+## Scan step: state after build and review (2026-11-27)
+
+Branch `feat/scan` (from `8cfe0c3`): Tasks 1-10 built on synthetic scans of HL1111_B1; 156 tests
+pass, 1 skipped (BG0249 absent). A fresh whole-branch review found 4 Critical and 6 Important
+issues; the 4 Critical and 5 Important were fixed, each with a test that failed first:
+
+- C1/C2 solder bridges (SMD and through-hole) were silent shorts or dropped: now cut across the
+  gap, kept per side, and asked about (off by default). Found on the way: through-hole rings read
+  as silkscreen, and round pads written as rotated squares touching the next pin.
+- C3 silkscreen lying along a gap joined two traces: inferred copper that joins two separately
+  seen areas is now unclear (costs about 7 meter checks on synthetic HL1111_B1, all about real
+  connections, kept by default).
+- C4 chained or three-way unclear areas were never asked about: one graph (scan/probes.py) now
+  clusters them and asks one question per extra net; answers never draw a denied connection.
+- Unknown packages and polar chip parts (LED in 0805) no longer get confident numbers; the ECC
+  fallback stops below 0.7 match; alignment works with tented vias (4 holes, rigid fit, RANSAC);
+  bodies without pads and pin-like free pads are flagged.
+
+Deferred minors: first matching team footprint wins; a rescan side loses its parts but the
+SchDoc is still written (exit 0); three malformed-input cases exit 3 instead of 2; `calibrate`
+has no catch-all; guessed pin-1 corners on rotated ICs.
+
+Constants marked `ponytail:` to retune on the first real scans (scan Task 11): MIN_CONTRAST,
+SILK_MAX_STROKE_MILS, _RING_COVER, _BODY_DIFF, THT_MIN_RING, _MIN_CORRELATION, _MAX_RMS,
+CATHODE_PAD (team diode footprints), and the designator-recall figure (synthetic 24-25/31).
