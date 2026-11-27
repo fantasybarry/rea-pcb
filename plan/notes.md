@@ -1,0 +1,72 @@
+# Notes: measured facts
+
+All probes ran on 2026-11-24 on macOS (M2), Python 3.12, altium-monkey 2026.9.22,
+shapely 2.2.0, olefile 0.47. Probe scripts were throwaway and are not in the repo.
+No generated file has been opened in Altium.
+
+## HL1111_B1 (Barry's sample, read-only)
+
+SHA-256 prefix: PcbDoc `d4282811e434`, SchDoc `ee34bcb39592`.
+
+- 43 components, 127 pads (123 on components, 4 free), 18 nets, 29 vias, copper on layers 1 and 32.
+- PCB and SchDoc netlists: 18/18 groups and names identical. Both read with altium-monkey.
+- Copper only: 23/23 groups match (18 nets + 5 unconnected pads:
+  U1.1, U1.12, U1.13, U44.1, U5.1).
+- The PCB holds symbol names and schematic IDs on 43/43 components. It must be stripped for tests.
+- Polygons are named `UnNamedNet4`, `UnNamedNet10`. Inference: copper was redrawn before the schematic.
+- D4 (3.0SMBJ36CA) has both pins on GND. R2 reads `3.3K 5% (103)`; 103 means 10K. Check both on the physical board.
+- `破损` (damaged) parts: C5, C7, D2, D3, U2.
+- Footprint `U3` is used by both U2 (MOSFET symbol) and U3 (regulator symbol). `1206` is used by R and C.
+- Expected decisions when stripped (estimate, not run): Strong 40, Likely U1, Unknown U2 and U3.
+
+## altium-monkey behaviour
+
+- `AltiumPcbDoc.from_file(path)`, `AltiumSchDoc(path_or_None)`, `AltiumSchLib(path)`.
+- PCB coordinates are 1/10000 mil integers. Pad layer 74 is multilayer; 1 top, 32 bottom.
+  Copper layers are 1-32. `component_index` and `net_index` are None when absent.
+- SchDoc placement input is in mils. Stored SchDoc units are 10 mil.
+- `SchDoc.extract_schlib()` returns an `AltiumSchLib` that must be saved. 10/10 HL1111 symbols came back.
+- Symbol names are sanitised (`/` becomes `_`).
+- `make_sch_wire`, `make_sch_power_port`, `make_sch_net_label`, `make_sch_no_erc`,
+  `make_sch_junction` + `doc.add_object(...)`. Wire + port saved, reloaded and netlisted.
+- `make_sch_power_port` wrote `ShowNetName=F` by default. Pass `show_net_name=True`.
+- `component.get_pin_hotspot(designator)` gives the electrical end in mils.
+
+### Traps found
+
+1. **Reload counts prove little.** 10/10 symbols reloaded while all were drawn in the wrong place.
+   Check positions and look at the image.
+2. **PartCount.** Altium files store parts + 1 (Cap = 2, CD4013 = 3). New files got parts (1, 2).
+   `set_part_count(parts + 1)` fixes the stored value (checked for CD4013).
+3. **LibraryPath** is written as the local path. Set it to `*`.
+4. **Hidden shared pins.** CD4013 pin 7 is hidden and shared by both units. Altium omits
+   `OwnerPartId` on these records. Not a lost pin.
+5. **Open problem:** after unhiding pin 7 and placing a GND port on it, altium-monkey's own
+   netlist did not list U1.7 (7/7 attempts, with and without a wire). In HL1111_B1 it does.
+   The independent reader must decide; see plan Task 5.
+6. **Chinese text.** New files write `Text=??` plus a correct `%UTF8%Text`. Altium's own file
+   writes GBK `Text` plus `%UTF8%Text`. Whether Altium accepts ours is unknown.
+   U5/U44 descriptions are GBK shown as Latin-1.
+
+## Raw SchDoc format (read with olefile)
+
+Stream `FileHeader`: repeated 4-byte little-endian header (low 24 bits = length) then
+`|KEY=VALUE|...` text ending in NUL. Record 0 is the header. Types: 1 component, 2 pin, 17 power
+port, 22 no-ERC, 25 net label, 27 wire, 29 junction, 34 designator, 41 parameter.
+
+- Pin owner component index = `OwnerIndex + 1` (137/137).
+- Missing `OwnerPartId` on a pin = shared by all units.
+- Pin hotspot = Location + PinLength along `PinConglomerate & 3` (0 right, 1 up, 2 left, 3 down).
+- Hidden pin = `PinConglomerate & 4`.
+
+## BG0249 (public Luxonis board)
+
+47 components, 138 pads, 79 vias, copper tracks on layers 1, 3, 32, plus filled regions.
+Useful for inner layers and regions, which HL1111_B1 does not have.
+
+## External facts
+
+- Altium PCB-to-schematic sync carries only designator, comment and footprint, plus net changes
+  from pin/part swaps: https://www.altium.com/documentation/altium-designer/keeping-schematics-pcb-synchronized
+- REA (`morluto/rea`): software targets only. Searching its tracked files for Altium, KiCad,
+  PcbDoc, netlist or schematic found nothing.
