@@ -70,7 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for the rea-pcb command. Returns 0 (ok), 1 (check failed), or 2 (bad input)."""
+    """Entry point. Returns 0 ok, 1 check failed, 2 bad input, 3 internal error."""
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -95,7 +95,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
         cfg = LayoutConfig()
-        report = generate(board, symbols, saved, answers, args.out, cfg)
+        try:
+            report = generate(board, symbols, saved, answers, args.out, cfg)
+        except Exception as exc:  # anything here is our bug, not bad input
+            logger.debug("generate failed", exc_info=True)
+            print(f"error: internal error, please report: {exc!r}", file=sys.stderr)
+            return 3
 
         if args.mapping is not None and answers.symbols:
             choices = resolve_choices(board, symbols, saved, answers)

@@ -131,3 +131,29 @@ def test_offline(
     out = tmp_path / "out"
     code = main([str(HL_PCB), "--ref-sch", str(HL_SCH), "-o", str(out)])
     assert code == 0
+
+
+def test_failed_gate_removes_stale_output(
+    monkeypatch: pytest.MonkeyPatch, HL_PCB: Path, HL_SCH: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("HL1111_B1.SchDoc", "HL1111_B1.svg", "HL1111_B1_2.SchDoc"):
+        (out / name).write_text("old run")
+    (out / "HL1111_B1_mine.SchDoc").write_text("user file")
+    monkeypatch.setattr(pipeline, "check_netlist", lambda expected, view: ("planted",))
+    assert main([str(HL_PCB), "--ref-sch", str(HL_SCH), "-o", str(out)]) == 1
+    assert sorted(p.name for p in out.iterdir()) == ["HL1111_B1_mine.SchDoc", "report.json"]
+
+
+def test_internal_error_is_reported_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, HL_PCB: Path, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("writer exploded")
+
+    monkeypatch.setattr("rea_pcb.cli.generate", _boom)
+    assert main([str(HL_PCB), "-o", str(tmp_path / "out")]) == 3
+    err = capsys.readouterr().err
+    assert "writer exploded" in err and "Traceback" not in err

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -27,6 +28,14 @@ _MULTI_SHEET_NOTE = (
     "Board split across multiple sheets; open all sheets in one Altium project "
     "with global net identifier scope."
 )
+
+
+def _remove_previous_output(out: Path, name: str) -> None:
+    """Delete an earlier run's <name>.SchDoc/.svg and <name>_<n> sheets, nothing else."""
+    own = re.compile(rf"{re.escape(name)}(_\d+)?\.(SchDoc|svg)")
+    for f in out.iterdir():
+        if f.is_file() and own.fullmatch(f.name):
+            f.unlink()
 
 
 def _apply_symbol_answer(
@@ -118,6 +127,7 @@ def generate(
             for sch_path, drawing in zip(tmp_schs, drawings, strict=True):
                 errors.extend(check_sheet_drawing(read_sch([sch_path]), drawing, cfg))
 
+        _remove_previous_output(out, board.name)
         if not errors:
             for stem, sch_path in zip(stems, tmp_schs, strict=True):
                 svg_text = render_svg(sch_path)
