@@ -174,3 +174,18 @@ def test_tht_solder_bridge_is_asked(hl_model: PcbModel, tmp_path: Path, width: f
     assert len(bridges) == 1 and bridges[0].probe is not None
     assert {names[k] for k in bridges[0].probe} == {("J9", "1"), ("J9", "2")}
     assert not any({("J9", "1"), ("J9", "2")} <= g for g in _true_side_groups(result.model, frame))
+
+
+def test_polar_part_in_a_chip_package_asks_for_pin1() -> None:
+    from shapely.geometry import box
+
+    from rea_pcb.scan.assemble import _numbers
+    from rea_pcb.scan.packages import PadBlob
+    from rea_pcb.scan.parts_img import FoundPart
+
+    pads = (PadBlob(0, 20, 40, 40, 0, "top"), PadBlob(80, 20, 40, 40, 0, "top"))
+    led = FoundPart(box(0, 0, 80, 40), "top", pads, "0805", "0805", ("1", "2"), False, ())
+    assert _numbers(led, 0, "LED3")[1]  # polarity unseen: a guess, so asked
+    assert _numbers(led, 0, "D12")[1]
+    assert not _numbers(led, 0, "R3")[1]  # a resistor has no polarity
+    assert _numbers(led, 180, "LED3")[0] == ("2", "1")  # the answer flips it

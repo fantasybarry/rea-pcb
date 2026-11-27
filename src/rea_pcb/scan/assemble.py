@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 FlagKind = Literal["pin1", "marking", "probe", "rescan", "bridge", "undrawable"]
 _MARKING_SCORE = 0.8  # weaker readings of a 3+ pad part's marking are asked
+_POLAR_REFS = frozenset({"D", "LED", "ZD", "CR", "VD"})  # designators of polar 2-pad parts
 _VIA_RING = 6.0  # mils of copper assumed around a via hole
 _SIDES: tuple[Side, Side] = ("top", "bottom")
 
@@ -143,12 +144,17 @@ def _turned(
     return centre[0] + rx * mirror, centre[1] + ry
 
 
-def _numbers(found: FoundPart, turn: int) -> tuple[tuple[str, ...], bool]:
-    """(pad numbers, guessed). A guess starts at the top-left corner seen from the part's side."""
+def _numbers(found: FoundPart, turn: int, ref: str) -> tuple[tuple[str, ...], bool]:
+    """(pad numbers, guessed). A guess starts at the top-left corner seen from the part's side.
+
+    A 2-pad part whose designator says it is polar (an LED in an 0805) counts as a guess unless
+    its band was seen: its pad order says nothing about polarity.
+    """
     pads = found.pads
     centre = (float(np.mean([p.x for p in pads])), float(np.mean([p.y for p in pads])))
+    polar = len(pads) == 2 and not found.pin1_seen and ref.rstrip("0123456789") in _POLAR_REFS
     if found.numbers is not None and turn == 0:
-        return found.numbers, False
+        return found.numbers, polar
     if found.numbers is not None:
         one = pads[found.numbers.index("1")]
         start = _turned((one.x, one.y), centre, turn, found.side)
@@ -159,7 +165,7 @@ def _numbers(found: FoundPart, turn: int) -> tuple[tuple[str, ...], bool]:
     if numbers is None:  # no convention applies: count outward from the start point
         order = sorted(range(len(pads)), key=lambda i: math.dist(start, (pads[i].x, pads[i].y)))
         numbers = tuple(str(order.index(i) + 1) for i in range(len(pads)))
-    return numbers, found.numbers is None
+    return numbers, found.numbers is None or polar
 
 
 def _part_geom(
@@ -214,7 +220,7 @@ def _ask(kind: FlagKind, ref: str = "", text: str = "", key: str = "") -> str:
 def _parts(obs: Observation, answers: ScanAnswers, flags: list[_Raised]) -> list[PartGeom]:
     parts = []
     for found, (ref, _), (text, score) in zip(obs.parts, obs.refs, obs.marks, strict=True):
-        numbers, guessed = _numbers(found, answers.turns.get(ref, 0))
+        numbers, guessed = _numbers(found, answers.turns.get(ref, 0), ref)
         if guessed and ref not in answers.turns:
             flags.append(("pin1", (ref,), _ask("pin1", ref), found.body, None))
         if _is_ic(found) and ref not in answers.parts and score < _MARKING_SCORE:
