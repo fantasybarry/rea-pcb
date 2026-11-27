@@ -21,8 +21,8 @@ from shapely.geometry import GeometryCollection, MultiPoint, MultiPolygon, Point
 from shapely.geometry.base import BaseGeometry
 
 from rea_pcb.pcb_model import PartGeom, PcbModel, Side, pad_polygon
+from rea_pcb.scan.scan_io import SCAN_NAMES
 
-SCAN_NAMES = ("top", "bottom", "bare_top", "bare_bottom", "backlit")
 _LID = (246, 246, 244)
 _SILVER = (192, 192, 186)
 _SILK = (238, 238, 232)
