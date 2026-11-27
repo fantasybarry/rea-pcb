@@ -43,11 +43,17 @@ _MARGIN_MILS = 300.0
 
 @dataclass(frozen=True)
 class Plant:
-    """A planted defect on one side's scans, in model mils: silkscreen text or a faint trace."""
+    """A planted feature in model mils: silkscreen text, a faint trace, or a bare drilled hole.
 
-    kind: Literal["silk", "faint"]
+    A hole goes through the board, so it shows on every scan whatever its side; width is its
+    diameter.
+    """
+
+    kind: Literal["silk", "faint", "hole"]
     side: Side
-    points: tuple[tuple[float, float], ...]  # silk: (top-left,); faint: (start, end)
+    points: tuple[
+        tuple[float, float], ...
+    ]  # silk: (top-left,); faint: (start, end); hole: (centre,)
     text: str = "ABC"
     width: float = 10.0
 
@@ -152,9 +158,10 @@ def _side_pads(model: PcbModel, side: Side) -> BaseGeometry:
     )
 
 
-def _holes(model: PcbModel) -> list[tuple[float, float, float]]:
+def _holes(model: PcbModel, cfg: SynthConfig) -> list[tuple[float, float, float]]:
     out = [(v.x, v.y, v.hole) for v in model.vias]
     out += [(p.x, p.y, p.hole) for q in model.parts for p in q.pads if p.hole > 0]
+    out += [(*p.points[0], p.width) for p in cfg.plants if p.kind == "hole"]
     return out
 
 
@@ -222,17 +229,17 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
                     c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
     if populated and cfg.hide_holes_when_populated:
         return
-    for x, y, d in _holes(model):
+    for x, y, d in _holes(model, cfg):
         c.fill(Point(x, y).buffer(d / 2), _LID)
 
 
-def _draw_backlit(c: _Canvas, model: PcbModel) -> None:
+def _draw_backlit(c: _Canvas, model: PcbModel, cfg: SynthConfig) -> None:
     c.fill(model.outline, (74, 74, 74))
     allcu = union_all(
         [*model.copper.values(), _side_pads(model, "top"), _side_pads(model, "bottom")]
     )
     c.fill(allcu, (38, 38, 38))
-    for x, y, d in _holes(model):
+    for x, y, d in _holes(model, cfg):
         c.fill(Point(x, y).buffer(d / 2), (250, 250, 250))
 
 
@@ -265,7 +272,7 @@ def render_scans(model: PcbModel, folder: Path, cfg: SynthConfig) -> Path:
     for k, name in enumerate(SCAN_NAMES):
         c = _Canvas(model, ppm)
         if name == "backlit":
-            _draw_backlit(c, model)
+            _draw_backlit(c, model, cfg)
         else:
             side: Side = "bottom" if name.endswith("bottom") else "top"
             _draw_side(c, model, side, not name.startswith("bare"), cfg)
