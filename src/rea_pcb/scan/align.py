@@ -55,6 +55,14 @@ def to_px(a: Aligned, x: float, y: float) -> tuple[int, int]:
     return int(round((x - x0) * a.px_per_mil)), int(round((ytop - y) * a.px_per_mil))
 
 
+def px_to_frame(a: Aligned, cols: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Aligned-raster pixels to frame mils, as an (N, 2) array."""
+    x0, ytop = a.origin
+    return np.column_stack(
+        [x0 + np.asarray(cols, float) / a.px_per_mil, ytop - np.asarray(rows, float) / a.px_per_mil]
+    )
+
+
 def _polys(geom: BaseGeometry) -> list[Polygon]:
     if isinstance(geom, Polygon):
         return [geom]
@@ -68,6 +76,8 @@ def geom_to_mask(a: Aligned, geom: BaseGeometry) -> np.ndarray:
     mask = np.zeros(a.images["backlit"].shape[:2], np.uint8)
     x0, ytop = a.origin
     for poly in _polys(geom):
+        if poly.is_empty:
+            continue
         rings = [poly.exterior, *poly.interiors]
         pts = [
             np.round(

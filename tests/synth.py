@@ -49,7 +49,7 @@ class Plant:
     diameter.
     """
 
-    kind: Literal["silk", "faint", "hole"]
+    kind: Literal["silk", "faint", "hole", "bridge"]
     side: Side
     points: tuple[
         tuple[float, float], ...
@@ -72,6 +72,7 @@ class SynthConfig:
     shift_mils: float = 0.0  # extra x offset on every scan but backlit (edge tests)
     hide_holes_when_populated: bool = False  # leads and solder fill the holes
     finish: Literal["hasl", "enig"] = "hasl"  # silver or gold exposed pads
+    pin1_dots: bool = True
     plants: tuple[Plant, ...] = ()
 
 
@@ -104,6 +105,8 @@ class _Canvas:
 
     def fill(self, geom: BaseGeometry, color: tuple[int, int, int]) -> None:
         for poly in _polys(geom):
+            if poly.is_empty:
+                continue
             rings = [poly.exterior, *poly.interiors]
             pts = [np.round([self.px(x, y) for x, y in r.coords]).astype(np.int32) for r in rings]
             cv2.fillPoly(self.img, pts, color)
@@ -145,7 +148,8 @@ def body_polygon(part: PartGeom) -> Polygon:
     small = min(min(p.w, p.h) for p in part.pads)
     rect = centres.minimum_rotated_rectangle
     if len(part.pads) >= 3:
-        shrunk = rect.buffer(-0.5 * max(max(p.w, p.h) for p in part.pads), join_style="mitre")
+        typical = sorted(max(p.w, p.h) for p in part.pads)[len(part.pads) // 2]
+        shrunk = rect.buffer(-0.5 * typical, join_style="mitre")  # leads half visible
         if isinstance(shrunk, Polygon) and not shrunk.is_empty:
             return shrunk
     grown = rect.buffer(0.35 * small, cap_style="square", join_style="mitre")
@@ -188,6 +192,8 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
     c.fill(pads, _GOLD if cfg.finish == "enig" else _SILVER)
     for plant in (p for p in cfg.plants if p.side == side and p.kind == "silk"):
         c.text(plant.text, *plant.points[0], 40, _SILK, mirror)
+    for plant in (p for p in cfg.plants if p.side == side and p.kind == "bridge"):
+        c.fill(LineString(plant.points).buffer(plant.width / 2), _SILVER)  # solder left behind
     parts = [p for p in model.parts if p.side == side]
     bodies = {p.ref: body_polygon(p) for p in parts}
     obstacles = union_all([model.copper[side], pads, *bodies.values()]).buffer(10)
@@ -199,6 +205,9 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
             if not box(sx, sy - th, sx + tw, sy).intersects(obstacles):
                 c.text(part.ref, sx, sy, 40, _SILK, mirror)
                 break
+    if not (populated and cfg.hide_holes_when_populated):
+        for x, y, d in _holes(model, cfg):  # before the bodies: a body hides the hole under it
+            c.fill(Point(x, y).buffer(d / 2), _LID)
     if populated:
         for part in parts:
             body = bodies[part.ref]
@@ -208,17 +217,20 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
             short = min(bx2 - bx1, by2 - by1)
             pad1 = next((p for p in part.pads if p.number == "1"), part.pads[0])
             centre = body.centroid
-            if len(part.pads) >= 3:
+            if len(part.pads) >= 3 and cfg.pin1_dots:
                 dot = Point(
-                    centre.x + 0.7 * (pad1.x - centre.x), centre.y + 0.7 * (pad1.y - centre.y)
+                    centre.x + 0.45 * (pad1.x - centre.x), centre.y + 0.45 * (pad1.y - centre.y)
                 )
-                c.fill(dot.buffer(0.15 * short), (226, 226, 226))
-            if part.ref.startswith("D"):
-                band = Point(
-                    centre.x + 0.6 * (pad1.x - centre.x), centre.y + 0.6 * (pad1.y - centre.y)
-                )
+                c.fill(dot.buffer(0.15 * short).intersection(body), (226, 226, 226))
+            if part.ref.startswith("D"):  # a stripe across the body at the cathode end
+                pad2 = next(p for p in part.pads if p is not pad1)
+                ux, uy = pad2.x - pad1.x, pad2.y - pad1.y
+                length = math.hypot(ux, uy)
+                bx, by = pad1.x + 0.3 * ux, pad1.y + 0.3 * uy
+                nx, ny = -uy / length * 500, ux / length * 500
+                stripe = LineString([(bx - nx, by - ny), (bx + nx, by + ny)])
                 c.fill(
-                    band.buffer(0.18 * short, cap_style="square").intersection(body),
+                    stripe.buffer(0.06 * length, cap_style="flat").intersection(body),
                     (150, 150, 150),
                 )
             mark = _marking(part)
@@ -227,10 +239,6 @@ def _draw_side(c: _Canvas, model: PcbModel, side: Side, populated: bool, cfg: Sy
                 tw, th = c.text_size_mils(mark, h)
                 if tw < bx2 - bx1:
                     c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
-    if populated and cfg.hide_holes_when_populated:
-        return
-    for x, y, d in _holes(model, cfg):
-        c.fill(Point(x, y).buffer(d / 2), _LID)
 
 
 def _draw_backlit(c: _Canvas, model: PcbModel, cfg: SynthConfig) -> None:

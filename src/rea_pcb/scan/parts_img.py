@@ -1,0 +1,274 @@
+"""Parts from the scans: bodies, the pads under them, package, pin 1 and pad numbers.
+
+Bodies are where the populated scan differs from the bare one. Pads are the exposed-metal blobs
+(through-hole pads merged across both sides). A dumbbell-shaped blob is split back into pads and
+the metal between them is kept as a bridge, for a probe task: solder left after desoldering.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from shapely import union_all
+from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
+from shapely.geometry.base import BaseGeometry
+
+from rea_pcb.pcb_model import Side
+from rea_pcb.scan.align import Aligned, geom_to_mask, mask_to_geom, px_to_frame
+from rea_pcb.scan.copper_img import CopperResult
+from rea_pcb.scan.holes import Hole
+from rea_pcb.scan.packages import Footprint, PadBlob, classify, match_footprints, number_pads
+
+logger = logging.getLogger(__name__)
+
+# ponytail: tuned on synthetic scans; retune on real ones (scan plan Task 11)
+_SHRINK = 2.2  # mils copper_img grew exposed pads by (blurred rim)
+_BODY_DIFF = 25.0  # populated vs bare colour distance (Lab) that marks a body
+_MIN_BODY = 150.0  # square mils
+_REACH = 40.0  # pads this close to a body belong to it
+_SOLIDITY = 0.85  # less than this, a blob may be pads joined by solder
+_BAND_DIFF = 80.0  # a stripe this much brighter or darker than the body is a band
+_SIDES: tuple[Side, Side] = ("top", "bottom")
+
+
+@dataclass(frozen=True)
+class FoundPart:
+    """One part found in the scans; numbers None means pin 1 could not be placed."""
+
+    body: Polygon
+    side: Side
+    pads: tuple[PadBlob, ...]
+    package: str
+    footprint: str
+    numbers: tuple[str, ...] | None
+    pin1_seen: bool
+    bridges: tuple[tuple[int, int, BaseGeometry], ...]  # pad index, pad index, metal between
+
+
+@dataclass
+class _Pad:
+    blob: PadBlob
+    poly: Polygon
+
+
+def _pieces(geom: BaseGeometry, min_area: float = 0.0) -> list[Polygon]:
+    if isinstance(geom, Polygon):
+        return [geom] if not geom.is_empty and geom.area > min_area else []
+    if isinstance(geom, MultiPolygon | GeometryCollection):
+        return [p for g in geom.geoms for p in _pieces(g, min_area)]
+    return []
+
+
+def _blob(poly: Polygon, side: Side | None) -> PadBlob:
+    rect = poly.minimum_rotated_rectangle
+    xs, ys = rect.exterior.coords.xy
+    e1 = (xs[1] - xs[0], ys[1] - ys[0])
+    e2 = (xs[2] - xs[1], ys[2] - ys[1])
+    a1 = math.degrees(math.atan2(e1[1], e1[0]))
+    a = (a1 + 45) % 90 - 45  # the edge direction closest to the x axis
+    w, h = (math.hypot(*e1), math.hypot(*e2))
+    if abs(((a1 - a) % 180) - 90) < 1:  # e1 is the vertical-ish edge
+        w, h = h, w
+    c = poly.centroid
+    return PadBlob(c.x, c.y, w, h, a, side)
+
+
+def _split(poly: Polygon) -> tuple[list[Polygon], list[Polygon]]:
+    """A blob -> (pads, bridges). Compact blobs are one pad."""
+    if poly.area / poly.convex_hull.area >= _SOLIDITY:
+        return [poly], []
+    for r in (3.0, 5.0, 8.0, 12.0):
+        pads = _pieces(poly.buffer(-r).buffer(r), 20.0)
+        if len(pads) >= 2:
+            return pads, _pieces(poly.difference(union_all(pads).buffer(1.0)), 5.0)
+    return [poly], []
+
+
+def _pads(
+    cu: CopperResult, holes: Sequence[Hole]
+) -> tuple[list[_Pad], list[tuple[int, int, BaseGeometry]]]:
+    pads: list[_Pad] = []
+    bridges: list[tuple[int, int, BaseGeometry]] = []
+    for side in _SIDES:
+        for blob in _pieces(cu.exposed[side]):
+            for piece in _pieces(blob.buffer(-_SHRINK), 4.0):
+                found, metal = _split(piece)
+                start = len(pads)
+                pads.extend(_Pad(_blob(p, side), p) for p in found)
+                joined: dict[tuple[int, int], list[Polygon]] = {}
+                for m in metal:  # metal that touches two pads is a bridge; corner trims are not
+                    touching = [i for i in range(start, len(pads)) if pads[i].poly.distance(m) < 2]
+                    if len(touching) >= 2:
+                        joined.setdefault((touching[0], touching[1]), []).append(m)
+                bridges.extend((i, j, union_all(ms)) for (i, j), ms in joined.items())
+    drop: set[int] = set()
+    for h in (h for h in holes if h.kind == "pad"):  # one through-hole pad, not two blobs
+        c = Point(h.x, h.y)
+        both = [i for i, p in enumerate(pads) if p.poly.distance(c) <= h.diameter / 2 + 3]
+        if both:
+            merged = union_all([pads[i].poly for i in both]).convex_hull
+            assert isinstance(merged, Polygon)
+            drop.update(both[1:])
+            pads[both[0]] = _Pad(_blob(merged, None), merged)
+    keep = [i for i in range(len(pads)) if i not in drop]
+    index = {old: new for new, old in enumerate(keep)}
+    kept_bridges = [(index[i], index[j], m) for i, j, m in bridges if i in index and j in index]
+    return [pads[i] for i in keep], kept_bridges
+
+
+def _disk(px: int) -> np.ndarray:
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
+
+
+def _bodies(a: Aligned, side: Side) -> list[Polygon]:
+    pop = cv2.cvtColor(a.images[side], cv2.COLOR_RGB2LAB).astype(np.float32)
+    bare = cv2.cvtColor(a.images[f"bare_{side}"], cv2.COLOR_RGB2LAB).astype(np.float32)
+    inside = cv2.erode(geom_to_mask(a, a.outline), _disk(3))
+    holes = union_all([Point(x, y).buffer(d / 2 + 4) for x, y, d in a.holes])
+    inside[geom_to_mask(a, holes) > 0] = 0  # a bright hole edge, slightly misaligned, is no body
+    distance = np.linalg.norm(pop - bare, axis=2)
+    mask = ((distance > _BODY_DIFF) & (inside > 0)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _disk(2))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _disk(4))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(mask, contours, -1, 255, thickness=cv2.FILLED)
+    return _pieces(mask_to_geom(a, mask), _MIN_BODY)
+
+
+def _gray_in(a: Aligned, side: Side, area: BaseGeometry) -> tuple[np.ndarray, np.ndarray]:
+    """Grey values and their frame positions inside an area of the populated scan."""
+    rows, cols = np.nonzero(geom_to_mask(a, area))
+    gray = cv2.cvtColor(a.images[side], cv2.COLOR_RGB2GRAY)
+    return gray[rows, cols].astype(np.float32), px_to_frame(a, cols, rows)
+
+
+def _dot(a: Aligned, side: Side, body: Polygon) -> tuple[float, float] | None:
+    """A small bright round mark inside the body (pin-1 dot)."""
+    inner = body.buffer(-3)
+    if inner.is_empty:
+        return None
+    mask = geom_to_mask(a, inner)
+    gray = cv2.cvtColor(a.images[side], cv2.COLOR_RGB2GRAY)
+    level = max(170.0, float(np.median(gray[mask > 0])) + 60)
+    holes = union_all([Point(x, y).buffer(d / 2 + 3) for x, y, d in a.holes])
+    mask[geom_to_mask(a, holes) > 0] = 0  # a hole showing through is not a mark
+    bright = ((gray > level) & (mask > 0)).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    lit = bright > 0
+    rect = body.minimum_rotated_rectangle
+    xs, ys = rect.exterior.coords.xy
+    short = min(
+        math.dist((xs[0], ys[0]), (xs[1], ys[1])), math.dist((xs[1], ys[1]), (xs[2], ys[2]))
+    )
+    best: tuple[float, tuple[float, float]] | None = None
+    for c in contours:
+        area, per = cv2.contourArea(c), cv2.arcLength(c, True)
+        if per == 0 or area == 0:
+            continue
+        round_ = 4 * math.pi * area / per**2
+        d = 2 * math.sqrt(area / math.pi) / a.px_per_mil
+        inside = np.zeros(bright.shape, np.uint8)
+        cv2.drawContours(inside, [c], -1, 1, thickness=cv2.FILLED)
+        filled = float(lit[inside > 0].mean())  # a dot is solid; the "0" of a marking is a ring
+        if round_ > 0.6 and filled > 0.85 and 0.05 * short <= d <= 0.45 * short:
+            m = cv2.moments(c)
+            centre = px_to_frame(
+                a, np.array([m["m10"] / m["m00"]]), np.array([m["m01"] / m["m00"]])
+            )
+            if best is None or round_ > best[0]:
+                best = (round_, (float(centre[0, 0]), float(centre[0, 1])))
+    return best[1] if best else None
+
+
+def _band(
+    a: Aligned, side: Side, body: Polygon, pads: Sequence[PadBlob]
+) -> tuple[float, float] | None:
+    """The pad nearer a stripe across the body (cathode band), if the stripe is in one half only."""
+    values, pts = _gray_in(a, side, body.buffer(-2))
+    if len(values) < 40:
+        return None
+    p0, p1 = np.array([pads[0].x, pads[0].y]), np.array([pads[1].x, pads[1].y])
+    t = (pts - p0) @ (p1 - p0) / float((p1 - p0) @ (p1 - p0))
+    edges = np.linspace(float(t.min()), float(t.max()), 25)
+    which = np.clip(np.digitize(t, edges) - 1, 0, 23)
+    counts = np.bincount(which, minlength=24)
+    means = np.bincount(which, weights=values, minlength=24) / np.maximum(counts, 1)
+    med = float(np.median(values))
+    stripe = [
+        (edges[k] + edges[k + 1]) / 2
+        for k in range(24)
+        if counts[k] and abs(means[k] - med) > _BAND_DIFF
+    ]
+    middle = (float(t.min()) + float(t.max())) / 2
+    if not stripe or (min(stripe) < middle < max(stripe)):
+        return None
+    end = pads[0] if max(stripe) < middle else pads[1]
+    return end.x, end.y
+
+
+def _square_pad(pads: Sequence[_Pad]) -> tuple[float, float] | None:
+    """Through-hole pin 1 is the one square pad among round ones."""
+    if len(pads) < 2 or any(p.blob.side is not None for p in pads):
+        return None
+    square = [p for p in pads if p.poly.area / p.poly.minimum_rotated_rectangle.area > 0.9]
+    return (square[0].blob.x, square[0].blob.y) if len(square) == 1 else None
+
+
+def _owner(pad: _Pad, bodies: Sequence[tuple[Side, Polygon]]) -> int | None:
+    """Nearest body on the pad's side; else a body on the other side directly above the pad."""
+    near = [
+        (pad.poly.distance(b), -pad.poly.intersection(b).area, k)
+        for k, (side, b) in enumerate(bodies)
+        if pad.blob.side in (side, None) and pad.poly.distance(b) <= _REACH
+    ]
+    if near:
+        return min(near)[2]
+    centre = Point(pad.blob.x, pad.blob.y)  # a pad beneath a body on the other side (edge fingers)
+    under = [k for k, (_, b) in enumerate(bodies) if b.buffer(10).contains(centre)]
+    return under[0] if under else None
+
+
+def find_parts(
+    a: Aligned, cu: CopperResult, holes: Sequence[Hole], footprints: Sequence[Footprint]
+) -> tuple[FoundPart, ...]:
+    """Every body with the pads it owns, named, with pin numbers where pin 1 can be placed."""
+    pads, bridges = _pads(cu, holes)
+    bodies = [(side, b) for side in _SIDES for b in _bodies(a, side)]
+    owned: dict[int, list[int]] = {}
+    for i, pad in enumerate(pads):
+        k = _owner(pad, bodies)
+        if k is not None:
+            owned.setdefault(k, []).append(i)
+    parts: list[FoundPart] = []
+    for k, idx in sorted(owned.items()):
+        side, body = bodies[k]
+        mine = [pads[i] for i in idx]
+        blobs = [p.blob for p in mine]
+        package = classify(blobs)
+        if len(blobs) == 2:
+            pin1 = _band(a, side, body, blobs)
+        else:
+            pin1 = _dot(a, side, body) or _square_pad(mine)
+        lib = match_footprints(blobs, footprints, side, pin1) if footprints else None
+        if lib is not None:
+            footprint, numbers = lib
+        else:
+            footprint, numbers = package, number_pads(blobs, package, pin1, side)
+        local = {i: n for n, i in enumerate(idx)}
+        own_bridges = tuple(
+            (local[i], local[j], m) for i, j, m in bridges if i in local and j in local
+        )
+        parts.append(
+            FoundPart(
+                body, side, tuple(blobs), package, footprint, numbers, pin1 is not None, own_bridges
+            )
+        )
+    logger.debug(
+        "%d parts, %d free pads", len(parts), len(pads) - sum(len(v) for v in owned.values())
+    )
+    return tuple(parts)
