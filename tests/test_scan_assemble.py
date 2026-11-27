@@ -41,13 +41,30 @@ def hl_obs(hl_scans: Path) -> Observation:
     return observe(hl_scans, calibration_for(SynthConfig()), [])
 
 
-def test_clean_board_needs_no_probes(
+def _probe_nets(
+    result: object, frame: PcbModel, truth: Groups
+) -> list[tuple[frozenset, frozenset]]:
+    """Each probe's two pads, as the true nets they belong to."""
+    names = _translate(result.model, frame)  # type: ignore[attr-defined]
+    net = {k: g for g in truth for k in g}
+    return [
+        (net[names[f.probe[0]]], net[names[f.probe[1]]])
+        for f in result.flags  # type: ignore[attr-defined]
+        if f.kind == "probe" and f.probe is not None
+    ]
+
+
+def test_clean_board_asks_only_safe_probes(
     hl_model: PcbModel, hl_scans: Path, hl_obs: Observation
 ) -> None:
     result = build(hl_obs, _NO_ANSWERS)
-    assert [f for f in result.flags if f.kind in ("probe", "bridge", "rescan")] == []
+    truth = find_groups(board_from_model(hl_model))
     frame = frame_model(hl_model, hl_scans)
-    assert _true_side_groups(result.model, frame) == find_groups(board_from_model(hl_model))
+    assert [f for f in result.flags if f.kind in ("bridge", "rescan", "undrawable")] == []
+    probes = _probe_nets(result, frame, truth)
+    assert len(probes) <= 10  # letters crossing traces: a few meter checks
+    assert all(a == b for a, b in probes)  # each asks about a connection that is really there
+    assert _true_side_groups(result.model, frame) == truth  # unanswered: kept, which is right
     assert len(result.model.parts) == 43
     assert all(len({p.number for p in q.pads}) == len(q.pads) for q in result.model.parts)
 
@@ -86,22 +103,26 @@ def test_faint_trace_becomes_one_probe(hl_model: PcbModel, tmp_path: Path) -> No
     folder = render_scans(hl_model, tmp_path, cfg)
     obs = observe(folder, calibration_for(cfg), [])
     frame = frame_model(hl_model, folder)
-    result = build(obs, _NO_ANSWERS)
-    probes = [f for f in result.flags if f.kind == "probe"]
-    assert len(probes) == 1
-    names = _translate(result.model, frame)
-    assert probes[0].probe is not None
-    assert {names[probes[0].probe[0]], names[probes[0].probe[1]]} <= {
-        k for g in find_groups(board_from_model(hl_model)) if ka in g or kb in g for k in g
-    }
-    key = "|".join(f"{r}.{n}" for r, n in probes[0].probe)
     truth = find_groups(board_from_model(hl_model))
+    net = {k: g for g in truth for k in g}
+    result = build(obs, _NO_ANSWERS)
+    planted = [
+        f
+        for f, (a, b) in zip(
+            [f for f in result.flags if f.kind == "probe" and f.probe is not None],
+            _probe_nets(result, frame, truth),
+            strict=True,
+        )
+        if {a, b} == {net[ka], net[kb]}
+    ]
+    assert len(planted) == 1
+    key = "|".join(f"{r}.{n}" for r, n in planted[0].probe)  # type: ignore[union-attr]
     no = build(obs, ScanAnswers({}, {}, {key: False}))
     assert _true_side_groups(no.model, frame) == truth
     yes = build(obs, ScanAnswers({}, {}, {key: True}))
     joined = next(g for g in _true_side_groups(yes.model, frame) if ka in g)
     assert kb in joined
-    assert not [f for f in yes.flags if f.kind == "probe"]
+    assert key not in {"|".join(f"{r}.{n}" for r, n in f.probe) for f in yes.flags if f.probe}
 
 
 def test_unchanged_model_without_answers_is_stable(hl_obs: Observation) -> None:

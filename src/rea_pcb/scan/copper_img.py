@@ -125,6 +125,30 @@ def _under_silk(
     return cu, lam
 
 
+def _silk_copper(
+    silk: np.ndarray, copper: np.ndarray, laminate: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """(copper, unclear) under silkscreen. Inferred copper that would join two copper areas
+    that are separate outside the silkscreen is unclear: the probe logic asks about it only when
+    the two areas belong to different nets.
+    """
+    under_cu, under_lam = _under_silk(silk, copper, laminate)
+    outside_n, outside = cv2.connectedComponents(copper.astype(np.uint8), connectivity=8)
+    n, inferred = cv2.connectedComponents(under_cu.astype(np.uint8), connectivity=8)
+    risky = np.zeros(silk.shape, bool)
+    for k in range(1, n):
+        rows, cols = np.nonzero(inferred == k)
+        r0, r1 = max(rows.min() - 1, 0), rows.max() + 2
+        c0, c1 = max(cols.min() - 1, 0), cols.max() + 2
+        piece = (inferred[r0:r1, c0:c1] == k).astype(np.uint8)
+        rim = cv2.dilate(piece, np.ones((3, 3), np.uint8)) > 0
+        touched = set(np.unique(outside[r0:r1, c0:c1][rim]).tolist()) - {0}
+        if len(touched) >= 2:
+            risky[r0:r1, c0:c1] |= piece > 0
+    unclear = silk & ~(under_cu & ~risky) & ~under_lam
+    return under_cu & ~risky, unclear
+
+
 def _side(
     a: Aligned, side: Side, inside: np.ndarray, holes: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
@@ -161,10 +185,8 @@ def _side(
     copper = (area & (t > 0.5) & (undecided == 0)) | (pads > 0)
     laminate = area & (t <= 0.5) & (undecided == 0)
     plated = copper | (holes > 0)  # a hole's own wall counts as copper next to a stroke
-    under_cu, under_lam = _under_silk(silk > 0, plated, laminate)
+    under_cu, unsure_silk = _silk_copper(silk > 0, plated, laminate)
     copper |= under_cu
-    unsure_silk = (silk > 0) & ~under_cu & ~under_lam
-    unsure_silk = cv2.morphologyEx(unsure_silk.astype(np.uint8) * 255, cv2.MORPH_OPEN, _disk(1))
     uncertain = ((undecided > 0) | (unsure_silk > 0)) & ~copper
     logger.debug("%s: contrast %.1f", side, contrast)
     return (
