@@ -52,7 +52,7 @@ def _split_bright(bright: np.ndarray, ppm: float) -> tuple[np.ndarray, np.ndarra
     n, labels = cv2.connectedComponents(bright)
     half_width = cv2.distanceTransform(bright, cv2.DIST_L2, 3)
     widest = np.zeros(n, np.float32)
-    np.maximum.at(widest, labels.ravel(), half_width.ravel())
+    np.maximum.at(widest, np.asarray(labels, np.int32).ravel(), half_width.ravel())
     thin = 2 * widest / ppm < SILK_MAX_STROKE_MILS
     thin[0] = False
     silk = thin[labels] & (bright > 0)
@@ -72,7 +72,7 @@ def _side(
     bright = (metal & (inside > 0) & (holes == 0)).astype(np.uint8) * 255
     pads, silk = _split_bright(bright, a.px_per_mil)
     pads = cv2.dilate(pads, _disk(2))  # the blurred rim of a pad is still the pad
-    silk = cv2.dilate(silk, _disk(2)) & ~pads
+    silk = np.where(pads > 0, 0, cv2.dilate(silk, _disk(2))).astype(np.uint8)
     area = (inside > 0) & (holes == 0) & (pads == 0) & (silk == 0)
 
     pixels = lab[area].astype(np.float32)
