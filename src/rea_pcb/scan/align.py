@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 _MARGIN_MILS = 50.0
 _REFLECTIVE_HOLE = 236  # grey level: the white lid seen through a hole (silkscreen comes close)
+_MAX_RMS = 3.0  # mils: a hole fit good enough to trust with few holes
+_MAX_STRETCH = 0.02  # scanner scale error is well under 1%
 _MIN_CORRELATION = 0.7  # ponytail: synthetic real fits 0.96-0.98, a wrong image 0.41; retune
 _ORDER = ("backlit", "bare_top", "bare_bottom", "top", "bottom")
 
@@ -118,6 +120,13 @@ def mask_to_geom(a: Aligned, mask: np.ndarray) -> BaseGeometry:
             poly.buffer(0.6 / ppm) if len(shell) >= 3 else Point(*shell[0]).buffer(0.6 / ppm)
         )
     return union_all(polys) if polys else Polygon()
+
+
+def _rigid(fit: Affine) -> bool:
+    """A scan is the board turned, moved and maybe flipped, never stretched: a fit that stretches
+    or shears more than a scanner's scale error matched stray bright spots, not holes."""
+    sv = np.linalg.svd(np.asarray(fit)[:, :2], compute_uv=False)
+    return bool(np.all(np.abs(sv - 1.0) < _MAX_STRETCH))
 
 
 def _three(m: np.ndarray) -> np.ndarray:
@@ -226,7 +235,7 @@ def align(scans: ScanSet, cal: Calibration) -> Aligned:
                 fit, rms, n = fit_points(frame_holes, px_to_mils(found[:, :2], ppm), guesses)
             except BoardError:
                 n = 0
-        if n >= max(3, len(frame_holes) // 2):
+        if n >= 4 and rms <= _MAX_RMS and _rigid(fit):  # tented vias hide many holes
             transforms[name] = _mils_fit_to_px(fit, ppm)
             logger.debug("%s: %d holes matched, rms %.2f mil", name, n, rms)
         elif name in ("top", "bottom"):
@@ -234,6 +243,9 @@ def align(scans: ScanSet, cal: Calibration) -> Aligned:
             transforms[name] = _correlate(img, bare, guesses, ppm, raster, size)
             logger.debug("%s: holes hidden (%d matched), aligned by correlation", name, n)
         else:
-            raise BoardError(f"{name}: only {n} holes matched the backlit scan; rescan {name}")
+            raise BoardError(
+                f"{name}: only {n} holes line up with the backlit scan (4 needed); check the "
+                "board lies flat with the lid closed, so holes show white"
+            )
         images[name] = _warp(img, transforms[name], raster, size)
     return Aligned(scans.name, ppm, origin, images, outline, holes, transforms)

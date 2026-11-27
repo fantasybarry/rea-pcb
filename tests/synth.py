@@ -73,6 +73,7 @@ class SynthConfig:
     hide_holes_when_populated: bool = False  # leads and solder fill the holes
     finish: Literal["hasl", "enig"] = "hasl"  # silver or gold exposed pads
     pin1_dots: bool = True
+    tented_vias: float = 0.0  # share of vias whose hole the mask covers (reflected light only)
     designators: bool = True  # silkscreen designators (off: a board with none printed)
     plants: tuple[Plant, ...] = ()
 
@@ -231,7 +232,9 @@ def _draw_side(
             if done:
                 break
     if not (populated and cfg.hide_holes_when_populated):
-        for x, y, d in _holes(model, cfg):  # before the bodies: a body hides the hole under it
+        for i, (x, y, d) in enumerate(_holes(model, cfg)):  # before the bodies: they hide holes
+            if i < len(model.vias) and (i * 7) % 10 < cfg.tented_vias * 10:
+                continue  # tented: the mask covers it, no lid shows through
             c.fill(Point(x, y).buffer(d / 2), _LID)
     if populated:
         for part in parts:

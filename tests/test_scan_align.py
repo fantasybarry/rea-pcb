@@ -84,3 +84,10 @@ def test_correlation_that_does_not_fit_stops(hl_aligned: Aligned, hl_scans: Path
     wrong = load_scans(hl_scans).images["bare_bottom"]  # a real board image, wrong content
     with pytest.raises(BoardError, match="could not line up"):
         _correlate(wrong, template, [guess], ppm, raster, size)
+
+
+def test_tented_vias_do_not_stop_alignment(hl_model: PcbModel, tmp_path: Path) -> None:
+    cfg = SynthConfig(rotation_deg=11.0, tented_vias=0.7)
+    folder = render_scans(hl_model, tmp_path / "s", cfg)
+    a = align(load_scans(folder), _CAL)
+    assert _worst_error_mils(a, hl_model, folder) < 2.0

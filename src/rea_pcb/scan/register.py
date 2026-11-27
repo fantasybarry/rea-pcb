@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 type Affine = np.ndarray  # 2x3: dst = A[:, :2] @ src + A[:, 2]
 _TOLERANCES = (40.0, 12.0, 5.0)  # mils, coarse to fine
+_AGREE = 1.5  # mils: pairs farther than this from the consensus fit are dropped
 
 
 def gray(img: np.ndarray) -> np.ndarray:
@@ -91,6 +92,23 @@ def _solve(src: np.ndarray, dst: np.ndarray) -> Affine:
     return np.asarray(sol.T)
 
 
+def _robust(src: np.ndarray, dst: np.ndarray) -> tuple[Affine, tuple[np.ndarray, np.ndarray]]:
+    """Least squares on the pairs that agree: a stray bright spot paired with a hole is dropped."""
+    if len(src) >= 4:
+        _, inliers = cv2.estimateAffine2D(
+            src.astype(np.float32),
+            dst.astype(np.float32),
+            method=cv2.RANSAC,
+            ransacReprojThreshold=_AGREE,
+            maxIters=2000,
+            confidence=0.999,
+        )
+        if inliers is not None and int(inliers.sum()) >= 3:
+            keep = inliers.ravel().astype(bool)
+            src, dst = src[keep], dst[keep]
+    return _solve(src, dst), (src, dst)
+
+
 def fit_points(
     src: np.ndarray, dst: np.ndarray, guesses: Sequence[Affine]
 ) -> tuple[Affine, float, int]:
@@ -106,9 +124,9 @@ def fit_points(
             keep = d[np.arange(len(src)), j] < tol
             if keep.sum() < 3:
                 break
-            a = _solve(src[keep], dst[j[keep]])
-            resid = np.linalg.norm(src[keep] @ a[:, :2].T + a[:, 2] - dst[j[keep]], axis=1)
-            rms, n = float(np.sqrt(np.mean(resid**2))), int(keep.sum())
+            a, used = _robust(src[keep], dst[j[keep]])
+            resid = np.linalg.norm(used[0] @ a[:, :2].T + a[:, 2] - used[1], axis=1)
+            rms, n = float(np.sqrt(np.mean(resid**2))), len(used[0])
         if n >= 3 and (best is None or (n, -rms) > (best[2], -best[1])):
             best = (a, rms, n)
     if best is None:
