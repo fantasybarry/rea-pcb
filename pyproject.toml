@@ -9,6 +9,9 @@ dependencies = [
     "olefile==0.47",
 ]
 
+[project.scripts]
+rea-pcb = "rea_pcb.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest",
