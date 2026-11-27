@@ -49,7 +49,7 @@ class Plant:
     diameter.
     """
 
-    kind: Literal["silk", "faint", "hole", "bridge"]
+    kind: Literal["silk", "faint", "hole", "bridge", "body"]
     side: Side
     points: tuple[
         tuple[float, float], ...
@@ -73,6 +73,7 @@ class SynthConfig:
     hide_holes_when_populated: bool = False  # leads and solder fill the holes
     finish: Literal["hasl", "enig"] = "hasl"  # silver or gold exposed pads
     pin1_dots: bool = True
+    no_body: tuple[str, ...] = ()  # parts whose body is not drawn (mask-coloured parts)
     tented_vias: float = 0.0  # share of vias whose hole the mask covers (reflected light only)
     designators: bool = True  # silkscreen designators (off: a board with none printed)
     plants: tuple[Plant, ...] = ()
@@ -237,7 +238,11 @@ def _draw_side(
                 continue  # tented: the mask covers it, no lid shows through
             c.fill(Point(x, y).buffer(d / 2), _LID)
     if populated:
-        for part in parts:
+        for plant in (p for p in cfg.plants if p.side == side and p.kind == "body"):
+            c.fill(
+                Point(*plant.points[0]).buffer(plant.width / 2, cap_style="square"), (26, 26, 28)
+            )
+        for part in (p for p in parts if p.ref not in cfg.no_body):
             body = bodies[part.ref]
             dark = (170, 128, 78) if part.ref.startswith("C") else (26, 26, 28)
             c.fill(body, dark)

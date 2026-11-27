@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from synth import Plant, SynthConfig, calibration_for, frame_model, render_scans
+from synth import Plant, SynthConfig, calibration_for, frame_model, render_scans, to_frame
 from test_scan_copper import _close_pads_of_two_nets
 
 from rea_pcb.copper import find_groups
@@ -60,7 +60,7 @@ def test_clean_board_asks_only_safe_probes(
     result = build(hl_obs, _NO_ANSWERS)
     truth = find_groups(board_from_model(hl_model))
     frame = frame_model(hl_model, hl_scans)
-    assert [f for f in result.flags if f.kind in ("bridge", "rescan", "undrawable")] == []
+    assert [f for f in result.flags if f.kind in ("bridge", "rescan", "undrawable", "loose")] == []
     probes = _probe_nets(result, frame, truth)
     assert len(probes) <= 10  # letters crossing traces: a few meter checks
     assert all(a == b for a, b in probes)  # each asks about a connection that is really there
@@ -189,3 +189,28 @@ def test_polar_part_in_a_chip_package_asks_for_pin1() -> None:
     assert _numbers(led, 0, "D12")[1]
     assert not _numbers(led, 0, "R3")[1]  # a resistor has no polarity
     assert _numbers(led, 180, "LED3")[0] == ("2", "1")  # the answer flips it
+
+
+def test_a_part_whose_body_was_not_seen_is_flagged(hl_model: PcbModel, tmp_path: Path) -> None:
+    from test_scan_holes import _free_spots
+
+    ((bx, by),) = _free_spots(hl_model, 1)
+    cfg = SynthConfig(no_body=("U5",), plants=(Plant("body", "top", ((bx, by),), width=60),))
+    folder = render_scans(hl_model, tmp_path, cfg)
+    result = build(observe(folder, calibration_for(cfg), []), _NO_ANSWERS)
+    u5 = next(p for p in frame_model(hl_model, folder).parts if p.ref == "U5")
+
+    def flagged(x: float, y: float) -> bool:
+        return any(
+            f.box[0] - 2 <= x <= f.box[2] + 2 and f.box[1] - 2 <= y <= f.box[3] + 2
+            for f in result.flags
+        )
+
+    # every pad of the part whose body was missed lies in some flag (loose pads, or the
+    # neighbours that took them and so became unknown packages asking for pin 1)
+    assert all(flagged(p.x, p.y) for p in u5.pads)
+    bx, by = to_frame(folder, bx, by)
+    assert any(
+        f.kind == "loose" and f.box[0] <= bx <= f.box[2] and f.box[1] <= by <= f.box[3]
+        for f in result.flags
+    )

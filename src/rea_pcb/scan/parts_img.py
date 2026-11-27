@@ -41,6 +41,9 @@ _SIDES: tuple[Side, Side] = ("top", "bottom")
 Bridge = tuple[int, int, BaseGeometry, Side]  # pad index, pad index, metal between, its side
 
 
+Loose = tuple[str, BaseGeometry]  # ("body", no pads under it) or ("pads", no body over them)
+
+
 @dataclass(frozen=True)
 class FoundPart:
     """One part found in the scans; numbers None means pin 1 could not be placed."""
@@ -329,6 +332,13 @@ def find_parts(
     a: Aligned, cu: CopperResult, holes: Sequence[Hole], footprints: Sequence[Footprint]
 ) -> tuple[FoundPart, ...]:
     """Every body with the pads it owns, named, with pin numbers where pin 1 can be placed."""
+    return find_parts_and_loose(a, cu, holes, footprints)[0]
+
+
+def find_parts_and_loose(
+    a: Aligned, cu: CopperResult, holes: Sequence[Hole], footprints: Sequence[Footprint]
+) -> tuple[tuple[FoundPart, ...], tuple[Loose, ...]]:
+    """find_parts, plus what fits no part: bodies without pads, and pads without a body."""
     pads, bridges = _pads(cu, holes)
     bodies = [(side, b) for side in _SIDES for b in _bodies(a, side)]
     owned: dict[int, list[int]] = {}
@@ -360,7 +370,33 @@ def find_parts(
                 body, side, tuple(blobs), package, footprint, numbers, pin1 is not None, own_bridges
             )
         )
-    logger.debug(
-        "%d parts, %d free pads", len(parts), len(pads) - sum(len(v) for v in owned.values())
-    )
-    return tuple(parts)
+    free = [i for i in range(len(pads)) if not any(i in v for v in owned.values())]
+    loose = [("body", bodies[k][1]) for k in range(len(bodies)) if k not in owned]
+    loose += [("pads", g) for g in _clusters([pads[i] for i in free], pads)]
+    logger.debug("%d parts, %d free pads, %d loose", len(parts), len(free), len(loose))
+    return tuple(parts), tuple(loose)
+
+
+def _clusters(free: Sequence[_Pad], every: Sequence[_Pad]) -> list[BaseGeometry]:
+    """Free pads that look like pins of a part whose body was not seen.
+
+    That is two or more free pads close together, or one free pad near a pad of about its own
+    size (a sibling pin taken by a neighbouring part). A lone free pad is a test point.
+    """
+
+    def sibling(p: _Pad) -> bool:
+        return any(
+            q is not p
+            and p.poly.distance(q.poly) <= _NEIGHBOURS
+            and abs(q.blob.w - p.blob.w) <= 0.2 * p.blob.w
+            and abs(q.blob.h - p.blob.h) <= 0.2 * p.blob.h
+            for q in every
+        )
+
+    grown = _pieces(union_all([p.poly.buffer(_NEIGHBOURS / 2) for p in free]))
+    out = []
+    for g in grown:
+        inside = [p for p in free if g.intersects(p.poly)]
+        if len(inside) >= 2 or any(sibling(p) for p in inside):
+            out.append(union_all([p.poly for p in inside]))
+    return out

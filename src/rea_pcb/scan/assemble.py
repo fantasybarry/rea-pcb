@@ -17,7 +17,7 @@ from typing import Literal
 
 import numpy as np
 from shapely import union_all
-from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
+from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from rea_pcb.model import PadKey
@@ -33,14 +33,14 @@ from rea_pcb.scan.copper_img import CopperResult, find_copper
 from rea_pcb.scan.holes import Hole, find_holes
 from rea_pcb.scan.ocr import assign_designators, read_markings, read_text
 from rea_pcb.scan.packages import load_pcblib, number_pads
-from rea_pcb.scan.parts_img import FoundPart, find_parts
+from rea_pcb.scan.parts_img import FoundPart, Loose, find_parts_and_loose
 from rea_pcb.scan.probes import Unclear, settle
 from rea_pcb.scan.scan_io import Calibration, load_scans
 from rea_pcb.symbols import UNMEASURED
 
 logger = logging.getLogger(__name__)
 
-FlagKind = Literal["pin1", "marking", "probe", "rescan", "bridge", "undrawable"]
+FlagKind = Literal["pin1", "marking", "probe", "rescan", "bridge", "undrawable", "loose"]
 _MARKING_SCORE = 0.8  # weaker readings of a 3+ pad part's marking are asked
 _POLAR_REFS = frozenset({"D", "LED", "ZD", "CR", "VD"})  # designators of polar 2-pad parts
 _VIA_RING = 6.0  # mils of copper assumed around a via hole
@@ -78,6 +78,7 @@ class Observation:
     parts: tuple[FoundPart, ...]
     refs: tuple[tuple[str, bool], ...]
     marks: tuple[tuple[str, float], ...]
+    loose: tuple[Loose, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,10 +99,10 @@ def observe(
     cu = find_copper(a)
     holes = find_holes(a, cu)
     footprints = tuple(f for lib in pcblibs for f in load_pcblib(lib))
-    parts = find_parts(a, cu, holes, footprints)
+    parts, loose = find_parts_and_loose(a, cu, holes, footprints)
     hits = read_text(a, "top") + read_text(a, "bottom")
     return Observation(
-        a, cu, holes, parts, assign_designators(a, parts, hits), read_markings(a, parts)
+        a, cu, holes, parts, assign_designators(a, parts, hits), read_markings(a, parts), loose
     )
 
 
@@ -195,13 +196,25 @@ def _is_ic(found: FoundPart) -> bool:
 
 
 _Raised = tuple[FlagKind, tuple[str, ...], str, BaseGeometry, tuple[PadKey, PadKey] | None]
-_ORDER = {"rescan": 0, "pin1": 1, "marking": 2, "undrawable": 3, "bridge": 4, "probe": 5}
+_ORDER = {
+    "rescan": 0,
+    "loose": 1,
+    "pin1": 2,
+    "marking": 3,
+    "undrawable": 4,
+    "bridge": 5,
+    "probe": 6,
+}
 
 
 def _ask(kind: FlagKind, ref: str = "", text: str = "", key: str = "") -> str:
     """What the person is asked to do, with the answers-file entry that settles it."""
     if kind == "rescan":
         return f"{ref}: copper is not visible through the solder mask; strip it, rescan bare_{ref}"
+    if kind == "loose" and text == "body":
+        return "A body with no pads: a part whose pads were not seen, or debris? Fix it in Altium"
+    if kind == "loose":
+        return "Pads that belong to no part (its body was not seen): add the part in Altium"
     if kind == "pin1":
         return (
             f"{ref}: pin 1 not visible; numbered from the top-left corner as a guess. "
@@ -217,14 +230,19 @@ def _ask(kind: FlagKind, ref: str = "", text: str = "", key: str = "") -> str:
     return f'{what} {a} and {b}: measure with a meter, answer probes {{"{key}": true or false}}'
 
 
+def _extent(found: FoundPart) -> BaseGeometry:
+    """The part as a person should see it in the flag picture: body and every pad."""
+    return union_all([found.body, *(Point(p.x, p.y).buffer(max(p.w, p.h) / 2) for p in found.pads)])
+
+
 def _parts(obs: Observation, answers: ScanAnswers, flags: list[_Raised]) -> list[PartGeom]:
     parts = []
     for found, (ref, _), (text, score) in zip(obs.parts, obs.refs, obs.marks, strict=True):
         numbers, guessed = _numbers(found, answers.turns.get(ref, 0), ref)
         if guessed and ref not in answers.turns:
-            flags.append(("pin1", (ref,), _ask("pin1", ref), found.body, None))
+            flags.append(("pin1", (ref,), _ask("pin1", ref), _extent(found), None))
         if _is_ic(found) and ref not in answers.parts and score < _MARKING_SCORE:
-            flags.append(("marking", (ref,), _ask("marking", ref, text), found.body, None))
+            flags.append(("marking", (ref,), _ask("marking", ref, text), _extent(found), None))
         comment = answers.parts.get(ref, {}).get("comment", text)
         parts.append(_part_geom(found, ref, comment, numbers, obs.holes))
     return parts
@@ -263,6 +281,8 @@ def build(obs: Observation, answers: ScanAnswers) -> ScanResult:
     flags: list[_Raised] = [
         ("rescan", (), _ask("rescan", s), a.outline, None) for s in obs.copper.rescan
     ]
+    for what, geom in obs.loose:
+        flags.append(("loose", (), _ask("loose", text=what), geom, None))
     parts = _parts(obs, answers, flags)
     vias = tuple(
         ViaGeom(h.x, h.y, h.diameter + 2 * _VIA_RING, h.diameter)
