@@ -73,6 +73,7 @@ class SynthConfig:
     hide_holes_when_populated: bool = False  # leads and solder fill the holes
     finish: Literal["hasl", "enig"] = "hasl"  # silver or gold exposed pads
     pin1_dots: bool = True
+    designators: bool = True  # silkscreen designators (off: a board with none printed)
     plants: tuple[Plant, ...] = ()
 
 
@@ -201,7 +202,7 @@ def _draw_side(
     parts = [p for p in model.parts if p.side == side]
     bodies = {p.ref: body_polygon(p) for p in parts}
     obstacles = union_all([pads, *bodies.values()]).buffer(10)  # silkscreen may cross traces
-    for part in parts:  # silkscreen designator in the first free spot around the body
+    for part in parts if cfg.designators else []:  # designator in the first free spot
         x1, y1, x2, y2 = bodies[part.ref].bounds
         done = False
         for h in (40.0, 32.0):
@@ -250,7 +251,7 @@ def _draw_side(
                 pad2 = next(p for p in part.pads if p is not pad1)
                 ux, uy = pad2.x - pad1.x, pad2.y - pad1.y
                 length = math.hypot(ux, uy)
-                bx, by = pad1.x + 0.3 * ux, pad1.y + 0.3 * uy
+                bx, by = pad1.x + 0.08 * ux, pad1.y + 0.08 * uy  # at the end, clear of the marking
                 nx, ny = -uy / length * 500, ux / length * 500
                 stripe = LineString([(bx - nx, by - ny), (bx + nx, by + ny)])
                 c.fill(
@@ -261,8 +262,14 @@ def _draw_side(
             if mark:
                 h = min(0.4 * short, 40.0)
                 tw, th = c.text_size_mils(mark, h)
-                if tw < bx2 - bx1:
-                    c.text(mark, centre.x - tw / 2, centre.y + th / 2, h, (224, 224, 224), mirror)
+                tx, ty = centre.x, centre.y
+                room = bx2 - bx1
+                if part.ref.startswith("D"):  # print in the half away from the band
+                    far = next(p for p in part.pads if p is not pad1)
+                    tx, ty = (centre.x + far.x) / 2, (centre.y + far.y) / 2
+                    room = (bx2 - bx1) / 2
+                if tw < room:
+                    c.text(mark, tx - tw / 2, ty + th / 2, h, (224, 224, 224), mirror)
                     drawn[f"marking:{part.ref}"] = mark
     return drawn
 

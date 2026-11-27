@@ -103,7 +103,15 @@ Verified unless marked inference.
 
 ## Scan-step dependencies (2026-11-27)
 
-- opencv-python-headless 5.1.0.95 (Apache-2.0), numpy 2.5.5 (BSD-3-Clause), pillow 12.3.0 (MIT-CMU).
+- opencv-python 5.1.0.95 (Apache-2.0), numpy 2.5.5 (BSD-3-Clause), pillow 12.3.0 (MIT-CMU).
+- rapidocr-onnxruntime 1.4.4 (Apache-2.0): PP-OCRv4 detection/recognition models ship inside the
+  wheel, so OCR runs offline (tested with sockets disabled). Pulls onnxruntime 1.32.0 and needs
+  opencv-python (not -headless): having both installs two copies of `cv2`, and removing one
+  deletes the shared files (seen 2026-11-27; fixed with `uv sync --reinstall-package opencv-python`).
+- Synthetic designator recall is 24-25 of 31 printed labels (PIL default font); real silkscreen
+  recall is unmeasured until scan Task 11. A read designator never went to the wrong part.
+- Known limit: a clipped marking can read with high confidence (e.g. "3.0SMBJ36C" at 0.99 when the
+  last letter ran under a band). Nothing flags that today.
 - pillow and lxml cannot be raised past their known CVEs (fixes: pillow 13.0.0, lxml 6.1.0):
   altium-monkey 2026.9.22 pins `pillow==12.3.0` and `lxml==6.0.2` exactly. Needs a newer
   altium-monkey release, or an override we would have to test ourselves.

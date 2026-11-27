@@ -19,6 +19,7 @@ _PREFIX_RE = re.compile(r"^[A-Za-z]+")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
 _GENERIC_MAP: dict[str, str] = {"R": "Res", "C": "Cap", "D": "D"}
 _CONNECTOR_PREFIXES: frozenset[str] = frozenset({"J", "CN", "P", "NC"})
+UNMEASURED = "unmeasured"  # value of an unmarked part nobody measured (scan step)
 
 
 class Level(StrEnum):
@@ -73,6 +74,8 @@ def _first_word_norm(comment: str) -> str:
 def mapping_key(part: Part) -> str | None:
     """Build saved-mapping key 'footprint|normalised first word', or None if damaged/empty."""
     if not part.comment.strip() or _is_damaged(part.comment):
+        return None
+    if part.comment.strip().lower() == UNMEASURED:
         return None
     word = _first_word_norm(part.comment)
     if not word:
