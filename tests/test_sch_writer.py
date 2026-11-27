@@ -137,3 +137,10 @@ def test_unconnected_pin_stays_alone(HL_SCH: Path, tmp_path: Path) -> None:
     view = read_sch([out])
     assert frozenset({("R1", "1")}) in view.groups
     assert frozenset({("R1", "2")}) in view.groups
+
+
+def test_generic_box_is_not_black(tmp_path: Path) -> None:
+    box = Placed("U9", 1, None, ("1", "2", "3", "4"), "?", 2000, 3000, 0)
+    out = tmp_path / "box.SchDoc"
+    write(Drawing((box,), (), (), (), (), ()), out)
+    assert 'fill="#000000" fill-opacity="1"' not in render_svg(out)

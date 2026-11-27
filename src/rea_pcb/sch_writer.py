@@ -27,7 +27,7 @@ from altium_monkey import (
     make_sch_rectangle,
     make_sch_wire,
 )
-from altium_monkey.altium_record_types import SchPointMils, SchRectMils
+from altium_monkey.altium_record_types import ColorValue, SchPointMils, SchRectMils
 
 from rea_pcb.symbols import Symbol
 
@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 _GENERIC_BOX_WIDTH = 600
 _GENERIC_PIN_LENGTH = 200
 _GENERIC_PIN_STEP = 100
+_BODY_BORDER = ColorValue.from_hex("#800000")  # Altium's default symbol colours
+_BODY_FILL = ColorValue.from_hex("#FFFFB0")
 _GND_NAMES = frozenset({"GND", "AGND", "DGND", "PGND", "VSS", "GND_POWER", "GND_SIGNAL"})
 
 
@@ -216,7 +218,9 @@ def _place_generic_box(doc: AltiumSchDoc, p: Placed) -> AltiumSchComponent:
             p.y + min(c1[1], c2[1]),
             p.x + max(c1[0], c2[0]),
             p.y + max(c1[1], c2[1]),
-        )
+        ),
+        color=_BODY_BORDER,  # without colours Altium reads the box as solid black
+        fill_color=_BODY_FILL,
     )
     doc.add_object(rect, owner=comp)
 
