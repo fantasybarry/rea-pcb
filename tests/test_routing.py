@@ -111,3 +111,20 @@ def test_hl1111_svg_has_no_overlapping_text(HL_PCB: Path, HL_SCH: Path, tmp_path
     write(d, out)
     overlaps = find_svg_text_overlaps(render_svg(out))
     assert overlaps == (), f"Overlapping SVG text pairs: {overlaps}"
+
+
+def test_hl1111_local_nets_use_connecting_wires(
+    HL_PCB: Path, HL_SCH: Path, tmp_path: Path
+) -> None:
+    """Local multi-pin signal nets should draw connecting wires rather than only stubs."""
+    b = read_board(HL_PCB)
+    g = find_groups(b)
+    syms = load_symbols([], [HL_SCH], tmp_path / "lib")
+    choices = {p.ref: choose(p, syms, {}) for p in b.parts}
+    names = name_nets(b, g, choices, {})
+    cfg = LayoutConfig()
+    d = route(place(b, g, choices, names, {}, cfg), g, names, cfg)
+    multi_seg = [w for w in d.wires if len(w) >= 3]
+    assert len(multi_seg) >= 15
+    assert len(d.junctions) >= 5
+    assert len(d.labels) <= 30

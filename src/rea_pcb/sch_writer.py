@@ -29,6 +29,7 @@ from altium_monkey import (
 )
 from altium_monkey.altium_record_types import ColorValue, SchPointMils, SchRectMils
 
+from rea_pcb.geometry import Point, Rect, is_gnd_name
 from rea_pcb.symbols import Symbol
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,6 @@ _GENERIC_PIN_LENGTH = 200
 _GENERIC_PIN_STEP = 100
 _BODY_BORDER = ColorValue.from_hex("#800000")  # Altium's default symbol colours
 _BODY_FILL = ColorValue.from_hex("#FFFFB0")
-_GND_NAMES = frozenset({"GND", "AGND", "DGND", "PGND", "VSS", "GND_POWER", "GND_SIGNAL"})
 
 
 @dataclass(frozen=True)
@@ -83,35 +83,42 @@ def _rotate_pt(dx: int, dy: int, orient: int) -> tuple[int, int]:
     return (dy, -dx)
 
 
-def _generic_layout(
+def _generic_pin_specs(
     pads: tuple[str, ...],
     rotation: int,
-) -> tuple[dict[str, tuple[int, int]], tuple[int, int, int, int]]:
+) -> tuple[list[tuple[str, Point, Point, Rotation90]], int, int]:
+    """Return ([(pad, body_edge_pt, hotspot_pt, pin_rot)], height, orient) for a generic box."""
     n = len(pads)
     left_count = (n + 1) // 2
-    right_count = n - left_count
-    rows = max(left_count, right_count, 1)
+    rows = max(left_count, n - left_count, 1)
     height = (rows + 1) * _GENERIC_PIN_STEP
     orient = _norm_orient(rotation)
+    left_rot, right_rot = Rotation90((2 + orient) % 4), Rotation90(orient % 4)
 
-    pts: dict[str, tuple[int, int]] = {}
-    for i in range(left_count):
-        ly = (rows - i) * _GENERIC_PIN_STEP
-        pts[pads[i]] = _rotate_pt(-_GENERIC_PIN_LENGTH, ly, orient)
-    for j in range(right_count):
-        ly = (rows - j) * _GENERIC_PIN_STEP
-        pts[pads[left_count + j]] = _rotate_pt(
-            _GENERIC_BOX_WIDTH + _GENERIC_PIN_LENGTH, ly, orient
+    specs: list[tuple[str, Point, Point, Rotation90]] = []
+    for i, pad_num in enumerate(pads):
+        is_left = i < left_count
+        row_idx = i if is_left else i - left_count
+        ly = (rows - row_idx) * _GENERIC_PIN_STEP
+        bx = 0 if is_left else _GENERIC_BOX_WIDTH
+        hx = -_GENERIC_PIN_LENGTH if is_left else _GENERIC_BOX_WIDTH + _GENERIC_PIN_LENGTH
+        specs.append(
+            (pad_num, _rotate_pt(bx, ly, orient), _rotate_pt(hx, ly, orient),
+             left_rot if is_left else right_rot)
         )
+    return specs, height, orient
 
+
+def _generic_layout(pads: tuple[str, ...], rotation: int) -> tuple[dict[str, Point], Rect]:
+    specs, height, orient = _generic_pin_specs(pads, rotation)
+    pts = {pad_num: hot for pad_num, _, hot, _ in specs}
     corners = [
         _rotate_pt(-_GENERIC_PIN_LENGTH, 0, orient),
         _rotate_pt(_GENERIC_BOX_WIDTH + _GENERIC_PIN_LENGTH, 0, orient),
         _rotate_pt(_GENERIC_BOX_WIDTH + _GENERIC_PIN_LENGTH, height, orient),
         _rotate_pt(-_GENERIC_PIN_LENGTH, height, orient),
     ]
-    xs = [c[0] for c in corners]
-    ys = [c[1] for c in corners]
+    xs, ys = [c[0] for c in corners], [c[1] for c in corners]
     return pts, (min(xs), min(ys), max(xs), max(ys))
 
 
@@ -191,13 +198,7 @@ def _configure_a3_sheet(doc: AltiumSchDoc) -> None:
 
 
 def _place_generic_box(doc: AltiumSchDoc, p: Placed) -> AltiumSchComponent:
-    n = len(p.pads)
-    left_count = (n + 1) // 2
-    right_count = n - left_count
-    rows = max(left_count, right_count, 1)
-    height = (rows + 1) * _GENERIC_PIN_STEP
-    orient = _norm_orient(p.rotation)
-
+    specs, height, orient = _generic_pin_specs(p.pads, p.rotation)
     comp = doc.add_component(
         lib_reference=f"BOX_{p.ref}",
         designator=p.ref,
@@ -210,8 +211,7 @@ def _place_generic_box(doc: AltiumSchDoc, p: Placed) -> AltiumSchComponent:
     comp.set_part_count(2)
     comp.library_path = "*"
 
-    c1 = _rotate_pt(0, 0, orient)
-    c2 = _rotate_pt(_GENERIC_BOX_WIDTH, height, orient)
+    c1, c2 = _rotate_pt(0, 0, orient), _rotate_pt(_GENERIC_BOX_WIDTH, height, orient)
     rect = make_sch_rectangle(
         bounds_mils=SchRectMils(
             p.x + min(c1[0], c2[0]),
@@ -224,32 +224,12 @@ def _place_generic_box(doc: AltiumSchDoc, p: Placed) -> AltiumSchComponent:
     )
     doc.add_object(rect, owner=comp)
 
-    left_rot = Rotation90((2 + orient) % 4)
-    right_rot = Rotation90(orient % 4)
-
-    for i in range(left_count):
-        ly = (rows - i) * _GENERIC_PIN_STEP
-        rx, ry = _rotate_pt(0, ly, orient)
-        pad_num = p.pads[i]
+    for pad_num, (rx, ry), _, pin_rot in specs:
         pin = make_sch_pin(
             designator=pad_num,
             name=pad_num,
             location_mils=SchPointMils(p.x + rx, p.y + ry),
-            orientation=left_rot,
-            length_mils=float(_GENERIC_PIN_LENGTH),
-            owner_part_id=1,
-        )
-        doc.add_object(pin, owner=comp)
-
-    for j in range(right_count):
-        ly = (rows - j) * _GENERIC_PIN_STEP
-        rx, ry = _rotate_pt(_GENERIC_BOX_WIDTH, ly, orient)
-        pad_num = p.pads[left_count + j]
-        pin = make_sch_pin(
-            designator=pad_num,
-            name=pad_num,
-            location_mils=SchPointMils(p.x + rx, p.y + ry),
-            orientation=right_rot,
+            orientation=pin_rot,
             length_mils=float(_GENERIC_PIN_LENGTH),
             owner_part_id=1,
         )
@@ -290,10 +270,7 @@ def _position_texts(comp: AltiumSchComponent, p: Placed) -> None:
 
 
 def _power_style(name: str) -> PowerObjectStyle:
-    upper = name.strip().upper()
-    if upper in _GND_NAMES or upper.startswith("GND") or upper.endswith("GND"):
-        return PowerObjectStyle.GND_POWER
-    return PowerObjectStyle.BAR
+    return PowerObjectStyle.GND_POWER if is_gnd_name(name) else PowerObjectStyle.BAR
 
 
 def write(d: Drawing, path: Path) -> None:

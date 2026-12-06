@@ -11,14 +11,12 @@ from pathlib import Path
 
 from altium_monkey import AltiumSchDoc, AltiumSchLib
 
-from rea_pcb.model import Part
+from rea_pcb.model import CONNECTOR_PREFIXES, Part, is_damaged_comment, ref_prefix
 
 logger = logging.getLogger(__name__)
 
-_PREFIX_RE = re.compile(r"^[A-Za-z]+")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]")
 _GENERIC_MAP: dict[str, str] = {"R": "Res", "C": "Cap", "D": "D"}
-_CONNECTOR_PREFIXES: frozenset[str] = frozenset({"J", "CN", "P", "NC"})
 UNMEASURED = "unmeasured"  # value of an unmarked part nobody measured (scan step)
 
 
@@ -57,15 +55,6 @@ def normalise(text: str) -> str:
     return _NON_ALNUM_RE.sub("", text.upper())
 
 
-def _is_damaged(comment: str) -> bool:
-    return comment.strip().startswith("破损")
-
-
-def _ref_prefix(ref: str) -> str:
-    m = _PREFIX_RE.match(ref.strip())
-    return m.group(0).upper() if m else ""
-
-
 def _first_word_norm(comment: str) -> str:
     parts = comment.strip().split()
     return normalise(parts[0]) if parts else ""
@@ -73,7 +62,7 @@ def _first_word_norm(comment: str) -> str:
 
 def mapping_key(part: Part) -> str | None:
     """Build saved-mapping key 'footprint|normalised first word', or None if damaged/empty."""
-    if not part.comment.strip() or _is_damaged(part.comment):
+    if not part.comment.strip() or is_damaged_comment(part.comment):
         return None
     if part.comment.strip().lower() == UNMEASURED:
         return None
@@ -188,11 +177,11 @@ def choose(
                 candidates=tuple(s.name for s in src_matches),
             )
 
-    prefix = _ref_prefix(part.ref)
-    is_generic_prefix = prefix in _GENERIC_MAP or prefix in _CONNECTOR_PREFIXES
+    prefix = ref_prefix(part.ref)
+    is_generic_prefix = prefix in _GENERIC_MAP or prefix in CONNECTOR_PREFIXES
 
     # Rule 3: Damaged non-generic parts stay Unknown.
-    if _is_damaged(part.comment) and not is_generic_prefix:
+    if is_damaged_comment(part.comment) and not is_generic_prefix:
         return Choice(
             ref=part.ref,
             symbol=None,
@@ -214,7 +203,7 @@ def choose(
                 reason=f"Generic {prefix} symbol {gen_matches[0].name}",
                 candidates=tuple(s.name for s in gen_matches),
             )
-    elif prefix in _CONNECTOR_PREFIXES:
+    elif prefix in CONNECTOR_PREFIXES:
         conn_matches = [s for s in eligible if s.name.startswith("CN_")]
         if conn_matches:
             lvl = Level.STRONG if len(conn_matches) == 1 else Level.LIKELY
@@ -268,4 +257,36 @@ def choose(
         level=Level.UNKNOWN,
         reason="No matching symbol found",
         candidates=tuple(s.name for s in eligible),
+    )
+
+
+def apply_answer(
+    part: Part,
+    base: Choice,
+    symbols: Sequence[Symbol],
+    answer: str | None,
+) -> Choice:
+    """Override a base Choice with a user-supplied symbol name if valid for part's pads."""
+    wanted = (answer or "").strip()
+    if not wanted:
+        return base
+    pad_set = set(part.pads)
+    eligible = [s for s in symbols if set(s.pins) == pad_set]
+    wanted_norm = normalise(wanted)
+    matches = [s for s in eligible if s.name == wanted or normalise(s.name) == wanted_norm]
+    if not matches:
+        return Choice(
+            ref=part.ref,
+            symbol=None,
+            level=Level.UNKNOWN,
+            reason=f"Answered symbol '{wanted}' not found with matching pad set",
+            candidates=tuple(s.name for s in eligible),
+        )
+    pick = matches[0]
+    return Choice(
+        ref=part.ref,
+        symbol=pick,
+        level=Level.STRONG,
+        reason=f"User answer ({pick.name})",
+        candidates=(pick.name,),
     )

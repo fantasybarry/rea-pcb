@@ -8,12 +8,11 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from rea_pcb.model import Board, Groups, PadKey
+from rea_pcb.model import Board, Groups, PadKey, natural_key
 from rea_pcb.symbols import Choice, Level
 
 logger = logging.getLogger(__name__)
 
-_NATURAL_CHUNK_RE = re.compile(r"(\d+)")
 _AUTO_NET_RE = re.compile(r"^Net[A-Za-z0-9]+_[A-Za-z0-9]+$")
 _POWER_PIN_PRIORITY = ("VCC", "VDD", "VIN", "VOUT", "+VS")
 _POWER_PIN_SET = frozenset(_POWER_PIN_PRIORITY)
@@ -29,20 +28,8 @@ class NetName:
     reason: str
 
 
-def _natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
-    parts: list[tuple[int, int | str]] = []
-    for chunk in _NATURAL_CHUNK_RE.split(text):
-        if not chunk:
-            continue
-        if chunk.isdigit():
-            parts.append((0, int(chunk)))
-        else:
-            parts.append((1, chunk.upper()))
-    return tuple(parts)
-
-
 def _pad_sort_key(pad: PadKey) -> tuple[tuple[tuple[int, int | str], ...], ...]:
-    return (_natural_key(pad[0]), _natural_key(pad[1]))
+    return (natural_key(pad[0]), natural_key(pad[1]))
 
 
 def _first_pad(group: frozenset[PadKey]) -> PadKey:

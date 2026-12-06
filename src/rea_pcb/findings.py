@@ -7,11 +7,10 @@ import re
 from dataclasses import dataclass
 
 from rea_pcb.copper import declared_groups, split_pads
-from rea_pcb.model import Board, Groups, PadKey, Part
+from rea_pcb.model import Board, Groups, PadKey, Part, is_damaged_comment, ref_prefix
 
 logger = logging.getLogger(__name__)
 
-_PREFIX_RE = re.compile(r"^[A-Za-z]+")
 _CODE_RE = re.compile(r"\((\d{3})[A-Za-z]?\)")
 _RES_VAL_RE = re.compile(r"(?i)(?:^|\s)(\d+(?:\.\d+)?)\s*(G|M|K|R|Ω|OHM)?(?:\s|$)")
 _RES_EURO_RE = re.compile(r"(?i)(?:^|\s)(\d+)(R|K|M)(\d+)(?:\s|$)")
@@ -45,11 +44,6 @@ class Finding:
     text: str
 
 
-def _ref_prefix(ref: str) -> str:
-    m = _PREFIX_RE.match(ref.strip())
-    return m.group(0).upper() if m else ""
-
-
 def _parse_res_ohms(comment: str) -> float | None:
     euro = _RES_EURO_RE.search(comment)
     if euro:
@@ -74,7 +68,7 @@ def _parse_cap_pf(comment: str) -> float | None:
 
 
 def _check_value_code(part: Part) -> Finding | None:
-    prefix = _ref_prefix(part.ref)
+    prefix = ref_prefix(part.ref)
     if prefix not in {"R", "C"}:
         return None
     code_match = _CODE_RE.search(part.comment)
@@ -113,7 +107,7 @@ def find_findings(board: Board, groups: Groups) -> tuple[Finding, ...]:
             findings.append(
                 Finding(kind="missing_value", refs=(part.ref,), text=f"{part.ref}: missing comment")
             )
-        elif comment.startswith("破损"):
+        elif is_damaged_comment(comment):
             findings.append(
                 Finding(
                     kind="damaged",

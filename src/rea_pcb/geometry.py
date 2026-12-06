@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 
 Rect = tuple[int, int, int, int]
 Point = tuple[int, int]
+Segment = tuple[Point, Point]
 
 _GND_EXACT = frozenset({"GND", "AGND", "DGND", "PGND", "VSS"})
 _POWER_PREFIXES = ("GND", "VSS", "VCC", "VDD", "VIN", "VOUT", "+VS", "+3", "+5", "+12", "+24", "-")
@@ -203,3 +204,142 @@ def merge_boxes(boxes: Sequence[Rect]) -> Rect:
         max(b[2] for b in boxes),
         max(b[3] for b in boxes),
     )
+
+
+def manhattan(a: Point, b: Point) -> int:
+    """Return Manhattan distance in mils between two points."""
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def seg_bounds(seg: Segment) -> Rect:
+    """Return the axis-aligned bounding box of a segment."""
+    (x1, y1), (x2, y2) = seg
+    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
+def exits_outward(pin: Point, other: Point, direction: Point) -> bool:
+    """Return True if segment pin->other leaves pin strictly along its outward direction."""
+    dx, dy = other[0] - pin[0], other[1] - pin[1]
+    return (dx * direction[0] + dy * direction[1]) > 0 and (dx == 0 or dy == 0)
+
+
+def point_on_seg(pt: Point, a: Point, b: Point) -> bool:
+    """Return True if pt lies on the closed segment [a, b]."""
+    px, py, (x1, y1), (x2, y2) = pt[0], pt[1], a, b
+    if px < min(x1, x2) or px > max(x1, x2) or py < min(y1, y2) or py > max(y1, y2):
+        return False
+    return (x2 - x1) * (py - y1) == (y2 - y1) * (px - x1)
+
+
+def segs_touch(s1: Segment, s2: Segment) -> bool:
+    """Return True if two axis-aligned segments intersect or share any point."""
+    (ax1, ay1), (ax2, ay2) = s1
+    (bx1, by1), (bx2, by2) = s2
+    return not (
+        max(ax1, ax2) < min(bx1, bx2)
+        or max(bx1, bx2) < min(ax1, ax2)
+        or max(ay1, ay2) < min(by1, by2)
+        or max(by1, by2) < min(ay1, ay2)
+    )
+
+
+def segs_conflict(s1: Segment, s2: Segment) -> bool:
+    """Return True if two segments overlap collinearly or touch at any endpoint/T-junction.
+
+    Strictly-interior perpendicular crossings return False (isolated in Altium schematics).
+    """
+    if not segs_touch(s1, s2):
+        return False
+    (ax1, ay1), (ax2, ay2) = s1
+    (bx1, by1), (bx2, by2) = s2
+    s1_v = ax1 == ax2
+    s2_v = bx1 == bx2
+    if s1_v == s2_v:
+        return True
+    if s1_v:
+        vx, vy1, vy2 = ax1, min(ay1, ay2), max(ay1, ay2)
+        hx1, hx2, hy = min(bx1, bx2), max(bx1, bx2), by1
+    else:
+        vx, vy1, vy2 = bx1, min(by1, by2), max(by1, by2)
+        hx1, hx2, hy = min(ax1, ax2), max(ax1, ax2), ay1
+    return not (hx1 < vx < hx2 and vy1 < hy < vy2)
+
+
+def seg_intersects_box(a: Point, b: Point, rect: Rect, allowed: frozenset[Point]) -> bool:
+    """Return True if orthogonal segment (a, b) touches or enters rect (ignoring allowed pins)."""
+    x1, y1, x2, y2 = rect
+    ax, ay, bx, by = a[0], a[1], b[0], b[1]
+    if ax == bx:
+        if ax < x1 or ax > x2:
+            return False
+        lo, hi = min(ay, by), max(ay, by)
+        if hi < y1 or lo > y2:
+            return False
+        if (lo == y2 and (ax, y2) in allowed) or (hi == y1 and (ax, y1) in allowed):
+            return False
+        return not ((ax == x1 or ax == x2) and lo == hi and (ax, lo) in allowed)
+    if ay == by:
+        if ay < y1 or ay > y2:
+            return False
+        lo, hi = min(ax, bx), max(ax, bx)
+        if hi < x1 or lo > x2:
+            return False
+        if (lo == x2 and (x2, ay) in allowed) or (hi == x1 and (x1, ay) in allowed):
+            return False
+        return not ((ay == y1 or ay == y2) and lo == hi and (lo, ay) in allowed)
+    return True
+
+
+def simplify_path(pts: Sequence[Point]) -> tuple[Point, ...]:
+    """Collapse consecutive duplicate and collinear waypoints in an orthogonal polyline."""
+    out: list[Point] = []
+    for pt in pts:
+        if out and out[-1] == pt:
+            continue
+        while len(out) >= 2 and (
+            (out[-2][0] == out[-1][0] == pt[0]) or (out[-2][1] == out[-1][1] == pt[1])
+        ):
+            out.pop()
+        out.append(pt)
+    return tuple(out)
+
+
+def ortho_candidates(
+    u: Point,
+    u_dir: Point,
+    v: Point,
+    v_dir: Point,
+    sheet: tuple[int, int],
+) -> list[tuple[Point, ...]]:
+    """Generate simplified orthogonal candidate paths from u to v, shortest/simplest first."""
+    cands: list[tuple[Point, ...]] = (
+        [(u, v)]
+        if u[0] == v[0] or u[1] == v[1]
+        else [(u, (v[0], u[1]), v), (u, (u[0], v[1]), v)]
+    )
+    steps = (100, 200, 400, 700)
+    step_pairs = sorted(((a, b) for a in steps for b in steps), key=lambda p: (p[0] + p[1], p))
+    for us, vs in step_pairs:
+        u_out = (u[0] + u_dir[0] * us, u[1] + u_dir[1] * us)
+        v_out = (v[0] + v_dir[0] * vs, v[1] + v_dir[1] * vs)
+        if not (
+            inside_sheet((*u_out, *u_out), sheet)
+            and inside_sheet((*v_out, *v_out), sheet)
+        ):
+            continue
+        cands.append((u, u_out, (v_out[0], u_out[1]), v_out, v))
+        cands.append((u, u_out, (u_out[0], v_out[1]), v_out, v))
+        if us <= 200 and vs <= 200:
+            mx = (u_out[0] + v_out[0]) // 200 * 100
+            my = (u_out[1] + v_out[1]) // 200 * 100
+            cands.append((u, u_out, (mx, u_out[1]), (mx, v_out[1]), v_out, v))
+            cands.append((u, u_out, (u_out[0], my), (v_out[0], my), v_out, v))
+
+    seen: set[tuple[Point, ...]] = set()
+    unique: list[tuple[Point, ...]] = []
+    for raw in cands:
+        path = simplify_path(raw)
+        if len(path) >= 2 and path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique

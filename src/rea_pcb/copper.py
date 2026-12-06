@@ -70,6 +70,19 @@ def split_pads(board: Board) -> frozenset[PadKey]:
     return frozenset(pad for pad, roots in pad_roots.items() if len(roots) > 1)
 
 
+def _append_unseen_part_pads(
+    board: Board,
+    groups: list[frozenset[PadKey]],
+    seen_pads: set[PadKey],
+) -> None:
+    for part in board.parts:
+        for pad_num in part.pads:
+            key: PadKey = (part.ref, pad_num)
+            if key not in seen_pads:
+                groups.append(frozenset({key}))
+                seen_pads.add(key)
+
+
 def find_groups(board: Board) -> Groups:
     """Compute pad connectivity groups purely from copper geometry."""
     root_pads, root_sizes, pad_roots = _compute_components(board)
@@ -89,13 +102,7 @@ def find_groups(board: Board) -> Groups:
             groups.append(frozenset(pads))
             seen_pads.update(pads)
 
-    for part in board.parts:
-        for pad_num in part.pads:
-            key: PadKey = (part.ref, pad_num)
-            if key not in seen_pads:
-                groups.append(frozenset({key}))
-                seen_pads.add(key)
-
+    _append_unseen_part_pads(board, groups, seen_pads)
     logger.debug("Found %d copper groups on %s", len(groups), board.name)
     return frozenset(groups)
 
@@ -118,11 +125,5 @@ def declared_groups(board: Board) -> Groups:
             groups.append(frozenset({item.pad}))
             seen_pads.add(item.pad)
 
-    for part in board.parts:
-        for pad_num in part.pads:
-            key: PadKey = (part.ref, pad_num)
-            if key not in seen_pads:
-                groups.append(frozenset({key}))
-                seen_pads.add(key)
-
+    _append_unseen_part_pads(board, groups, seen_pads)
     return frozenset(groups)

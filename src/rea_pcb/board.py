@@ -253,55 +253,51 @@ def _extract_parts(doc: AltiumPcbDoc) -> tuple[Part, ...]:
     return tuple(parts)
 
 
+def _append_single_layer(
+    items: list[Copper],
+    layer: int,
+    shape: BaseGeometry | None,
+    nets: Sequence[str],
+    net_index: int | None,
+) -> None:
+    _check_not_plane(layer)
+    if layer in COPPER_LAYERS and shape is not None:
+        items.append(
+            Copper(
+                shape=shape,
+                layers=frozenset({layer}),
+                pad=None,
+                net=_net_name(nets, net_index),
+            )
+        )
+
+
 def _extract_copper(doc: AltiumPcbDoc, parts: Sequence[Part]) -> tuple[Copper, ...]:
     nets = [n.name for n in doc.nets]
     items: list[Copper] = []
 
     for track in doc.tracks:
-        if track.is_keepout or track.is_polygon_outline:
-            continue
-        _check_not_plane(track.layer)
-        if track.layer not in COPPER_LAYERS:
-            continue
-        items.append(
-            Copper(
-                shape=_track_shape(track),
-                layers=frozenset({track.layer}),
-                pad=None,
-                net=_net_name(nets, track.net_index),
-            )
-        )
+        if not (track.is_keepout or track.is_polygon_outline):
+            _append_single_layer(items, track.layer, _track_shape(track), nets, track.net_index)
 
     for arc in doc.arcs:
-        if arc.is_keepout or arc.is_polygon_outline:
-            continue
-        _check_not_plane(arc.layer)
-        if arc.layer not in COPPER_LAYERS:
-            continue
-        items.append(
-            Copper(
-                shape=_arc_shape(arc),
-                layers=frozenset({arc.layer}),
-                pad=None,
-                net=_net_name(nets, arc.net_index),
-            )
-        )
+        if not (arc.is_keepout or arc.is_polygon_outline):
+            _append_single_layer(items, arc.layer, _arc_shape(arc), nets, arc.net_index)
 
     for via in doc.vias:
         if via.is_keepout:
             continue
         layers = _via_layers(via)
-        if not layers:
-            continue
-        radius = max(via.diameter * _RAW_TO_MIL * 0.5, 0.5)
-        items.append(
-            Copper(
-                shape=Point(via.x * _RAW_TO_MIL, via.y * _RAW_TO_MIL).buffer(radius),
-                layers=layers,
-                pad=None,
-                net=_net_name(nets, via.net_index),
+        if layers:
+            radius = max(via.diameter * _RAW_TO_MIL * 0.5, 0.5)
+            items.append(
+                Copper(
+                    shape=Point(via.x * _RAW_TO_MIL, via.y * _RAW_TO_MIL).buffer(radius),
+                    layers=layers,
+                    pad=None,
+                    net=_net_name(nets, via.net_index),
+                )
             )
-        )
 
     for pad in doc.pads:
         if pad.is_keepout:
@@ -309,10 +305,12 @@ def _extract_copper(doc: AltiumPcbDoc, parts: Sequence[Part]) -> tuple[Copper, .
         layers = _pad_layers(pad)
         if not layers:
             continue
-        pad_key: PadKey | None = None
         idx = pad.component_index
-        if idx is not None and 0 <= idx < len(parts):
-            pad_key = (parts[idx].ref, str(pad.designator))
+        pad_key: PadKey | None = (
+            (parts[idx].ref, str(pad.designator))
+            if idx is not None and 0 <= idx < len(parts)
+            else None
+        )
         items.append(
             Copper(
                 shape=_pad_shape(pad),
@@ -323,37 +321,14 @@ def _extract_copper(doc: AltiumPcbDoc, parts: Sequence[Part]) -> tuple[Copper, .
         )
 
     for fill in doc.fills:
-        if fill.is_keepout or fill.is_polygon_outline:
-            continue
-        _check_not_plane(fill.layer)
-        if fill.layer not in COPPER_LAYERS:
-            continue
-        items.append(
-            Copper(
-                shape=_fill_shape(fill),
-                layers=frozenset({fill.layer}),
-                pad=None,
-                net=_net_name(nets, fill.net_index),
-            )
-        )
+        if not (fill.is_keepout or fill.is_polygon_outline):
+            _append_single_layer(items, fill.layer, _fill_shape(fill), nets, fill.net_index)
 
     for region in (*doc.regions, *doc.shapebased_regions):
-        if not _is_copper_region(region):
-            continue
-        _check_not_plane(region.layer)
-        if region.layer not in COPPER_LAYERS:
-            continue
-        geom = _region_shape(region)
-        if geom is None:
-            continue
-        items.append(
-            Copper(
-                shape=geom,
-                layers=frozenset({region.layer}),
-                pad=None,
-                net=_net_name(nets, region.net_index),
+        if _is_copper_region(region):
+            _append_single_layer(
+                items, region.layer, _region_shape(region), nets, region.net_index
             )
-        )
 
     return tuple(items)
 

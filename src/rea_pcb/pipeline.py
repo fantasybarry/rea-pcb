@@ -14,13 +14,13 @@ from rea_pcb.checks import check_board_coverage, check_drawing, check_netlist, c
 from rea_pcb.copper import find_groups
 from rea_pcb.findings import find_findings
 from rea_pcb.layout import LayoutConfig, place_sheets
-from rea_pcb.model import Board, Part
+from rea_pcb.model import Board
 from rea_pcb.names import name_nets
 from rea_pcb.report import Answers, Report, build_report, write_report
 from rea_pcb.routing import route
 from rea_pcb.sch_reader import read_sch
 from rea_pcb.sch_writer import render_svg, write
-from rea_pcb.symbols import Choice, Level, Symbol, choose, normalise
+from rea_pcb.symbols import Choice, Symbol, apply_answer, choose
 
 logger = logging.getLogger(__name__)
 
@@ -38,39 +38,6 @@ def _remove_previous_output(out: Path, name: str) -> None:
             f.unlink()
 
 
-def _apply_symbol_answer(
-    part: Part,
-    base: Choice,
-    symbols: Sequence[Symbol],
-    answers: Answers,
-) -> Choice:
-    if part.ref not in answers.symbols:
-        return base
-    wanted = answers.symbols[part.ref].strip()
-    if not wanted:
-        return base
-    pad_set = set(part.pads)
-    eligible = [s for s in symbols if set(s.pins) == pad_set]
-    wanted_norm = normalise(wanted)
-    matches = [s for s in eligible if s.name == wanted or normalise(s.name) == wanted_norm]
-    if not matches:
-        return Choice(
-            ref=part.ref,
-            symbol=None,
-            level=Level.UNKNOWN,
-            reason=f"Answered symbol '{wanted}' not found with matching pad set",
-            candidates=tuple(s.name for s in eligible),
-        )
-    pick = matches[0]
-    return Choice(
-        ref=part.ref,
-        symbol=pick,
-        level=Level.STRONG,
-        reason=f"User answer ({pick.name})",
-        candidates=(pick.name,),
-    )
-
-
 def resolve_choices(
     board: Board,
     symbols: Sequence[Symbol],
@@ -79,7 +46,9 @@ def resolve_choices(
 ) -> dict[str, Choice]:
     """Select symbols for all parts on board, applying any user answers."""
     return {
-        part.ref: _apply_symbol_answer(part, choose(part, symbols, saved), symbols, answers)
+        part.ref: apply_answer(
+            part, choose(part, symbols, saved), symbols, answers.symbols.get(part.ref)
+        )
         for part in board.parts
     }
 
