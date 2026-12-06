@@ -109,3 +109,30 @@ def test_calibrate_command(hl_scans: Path, HL_PCB: Path, tmp_path: Path) -> None
     )
     assert code == 0
     assert abs(load_calibration(f, "flatbed-1").scale_x - 1 / 1.003) < 0.0005
+
+
+def test_scanned_board_turned_23_degrees_gets_a_schematic(
+    hl_model: PcbModel, HL_SCH: Path, tmp_path: Path
+) -> None:
+    """Regression: this scanned board left a column of connector pins 100 mil apart with only
+    short label stubs; one label flipped below its wire, the flips chained, and the last pin's
+    label overlapped its neighbour, so the drawing check refused to write any SchDoc."""
+    folder = render_scans(hl_model, tmp_path / "HL1111_B1", SynthConfig(rotation_deg=23.0))
+    out = tmp_path / "out"
+    code = main(
+        [
+            "scan",
+            str(folder),
+            "-o",
+            str(out),
+            "--calibration",
+            str(_calibration(tmp_path)),
+            "--scanner",
+            "synthetic",
+            "--ref-sch",
+            str(HL_SCH),
+        ]
+    )
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["checks"] == []
+    assert code == 0 and list(out.glob("HL1111_B1*.SchDoc"))
